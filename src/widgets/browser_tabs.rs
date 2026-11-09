@@ -265,7 +265,7 @@ fn fetch_favicon(url: &str) -> Result<ImageSurface> {
     rgba_to_cairo_surface(image.as_raw(), image.width(), image.height())
 }
 
-fn rgba_to_cairo_surface(rgba: &[u8], width: u32, height: u32) -> Result<ImageSurface> {
+pub(crate) fn rgba_to_cairo_surface(rgba: &[u8], width: u32, height: u32) -> Result<ImageSurface> {
     let mut surface = ImageSurface::create(Format::ARgb32, width as i32, height as i32)
         .context("creating favicon surface")?;
     let stride = surface.stride() as usize;
