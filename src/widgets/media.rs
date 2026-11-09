@@ -29,6 +29,9 @@ pub(crate) struct MediaWidget {
     active: Option<MediaPress>,
     /// The art URL last decoded, and its surface (None when it failed to load).
     art: Option<(String, Option<ImageSurface>)>,
+    /// When set, touching the scrubber opens this layer (a wider scrubber)
+    /// instead of seeking in place.
+    expand_layer: Option<String>,
 }
 
 impl MediaWidget {
@@ -37,6 +40,15 @@ impl MediaWidget {
             changed: true,
             active: None,
             art: None,
+            expand_layer: None,
+        }
+    }
+
+    /// A compact widget whose scrubber opens `layer` rather than seeking.
+    pub(crate) fn expanding_to(layer: impl Into<String>) -> MediaWidget {
+        MediaWidget {
+            expand_layer: Some(layer.into()),
+            ..MediaWidget::new()
         }
     }
 
@@ -50,6 +62,13 @@ impl MediaWidget {
     }
 
     pub(crate) fn on_press(&mut self, x: f64, region: &Region, store: &Store) -> Option<Action> {
+        // The whole progress area — timestamp label and scrubber — expands.
+        if let Some(layer) = &self.expand_layer {
+            let (_, (left, right), _) = self.layout(region);
+            if x >= left && x <= right {
+                return Some(Action::PushLayer(layer.clone()));
+            }
+        }
         if self.is_in_scrub_well(x, region, store) {
             if let Some(seek) = self.seek_from_x(x, region, store) {
                 self.active = Some(MediaPress::Scrubber);

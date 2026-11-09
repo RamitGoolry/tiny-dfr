@@ -578,11 +578,12 @@ fn load_config() -> Result<(Config, LayerStore)> {
     ])
     .context("building the terminal-pi layer")?;
     // Shown while VLC is focused. Transport goes over MPRIS; track/fullscreen
-    // toggles send VLC's default hotkeys to the focused window.
+    // toggles send VLC's default hotkeys to the focused window. The compact
+    // scrubber opens the full-width media overlay to scrub.
     let vlc_layer = FunctionLayer::from_cells(vec![
         Cell {
             stretch: 6,
-            widget: Widget::Media(MediaWidget::new()),
+            widget: Widget::Media(MediaWidget::expanding_to("media-overlay")),
         },
         Cell {
             stretch: 1,
