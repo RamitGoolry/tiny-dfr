@@ -12,7 +12,8 @@ pub(crate) mod slider;
 
 pub(crate) use browser_tabs::BrowserTabsWidget;
 pub(crate) use button::{
-    Button, DapContinuePauseButton, PiModelButton, PiThinkingButton, PiWorkflowModeButton,
+    Button, DapContinuePauseButton, MediaRateButton, MediaSeekButton, PiModelButton,
+    PiThinkingButton, PiWorkflowModeButton,
 };
 pub(crate) use dbui_connections::DbuiConnectionsWidget;
 pub(crate) use media::MediaWidget;

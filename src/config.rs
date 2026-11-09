@@ -4,7 +4,8 @@ use crate::layer::LayerStore;
 use crate::widgets::button::KeyButton;
 use crate::widgets::{
     BrightnessSlider, Button, Cell, DapContinuePauseButton, DbuiConnectionsWidget, KbdIllumSlider,
-    PiModelButton, PiThinkingButton, PiWorkflowModeButton, VolumeSlider, Widget,
+    MediaRateButton, MediaSeekButton, MediaWidget, PiModelButton, PiThinkingButton,
+    PiWorkflowModeButton, VolumeSlider, Widget,
 };
 use anyhow::{anyhow, Context, Result};
 use cairo::FontFace;
@@ -23,6 +24,8 @@ use std::{
 };
 
 const USER_CFG_REL_PATH: &str = ".config/tiny-dfr/config.toml";
+/// How far the VLC layer's skip buttons jump, in microseconds.
+const VLC_SKIP_US: f64 = 10_000_000.0;
 
 fn user_cfg_path() -> Option<PathBuf> {
     env::var_os("HOME").map(|home| PathBuf::from(home).join(USER_CFG_REL_PATH))
@@ -151,6 +154,32 @@ fn load_font(name: &str) -> Result<FontFace> {
         .new_face(file_name, file_idx)
         .map_err(|e| anyhow!("loading font face '{file_name}': {e}"))?;
     FontFace::create_from_ft(&face).map_err(|e| anyhow!("creating cairo font face: {e}"))
+}
+
+/// A one-cell icon button that sends `keys` to the focused window.
+fn icon_key_cell(icon: &str, keys: Vec<Key>) -> Result<Cell> {
+    let cfg = ButtonConfig {
+        icon: Some(icon.into()),
+        text: None,
+        theme: None,
+        action: keys,
+        stretch: None,
+        time: None,
+        locale: None,
+        launch: None,
+        battery: None,
+        media: None,
+        browser_tabs: None,
+        icon_width: None,
+        icon_height: None,
+        open_layer: None,
+        push_layer: None,
+        pop_layer: None,
+    };
+    Ok(Cell {
+        stretch: 1,
+        widget: Widget::Button(Button::from_config(cfg)?),
+    })
 }
 
 fn load_config() -> Result<(Config, LayerStore)> {
@@ -548,6 +577,36 @@ fn load_config() -> Result<(Config, LayerStore)> {
         },
     ])
     .context("building the terminal-pi layer")?;
+    // Shown while VLC is focused. Transport goes over MPRIS; track/fullscreen
+    // toggles send VLC's default hotkeys to the focused window.
+    let vlc_layer = FunctionLayer::from_cells(vec![
+        Cell {
+            stretch: 6,
+            widget: Widget::Media(MediaWidget::new()),
+        },
+        Cell {
+            stretch: 1,
+            widget: Widget::Button(Button::new(Box::new(MediaSeekButton::new(
+                "replay_10",
+                -VLC_SKIP_US,
+            )?))),
+        },
+        Cell {
+            stretch: 1,
+            widget: Widget::Button(Button::new(Box::new(MediaSeekButton::new(
+                "forward_10",
+                VLC_SKIP_US,
+            )?))),
+        },
+        Cell {
+            stretch: 1,
+            widget: Widget::Button(Button::new(Box::new(MediaRateButton::new()?))),
+        },
+        icon_key_cell("subtitles", vec![Key::V])?,
+        icon_key_cell("audiotrack", vec![Key::B])?,
+        icon_key_cell("fullscreen", vec![Key::F])?,
+    ])
+    .context("building the vlc layer")?;
     let launcher_icon_size = 44;
     let app_launcher_layer = FunctionLayer::from_cells(vec![
         Cell {
@@ -687,6 +746,7 @@ fn load_config() -> Result<(Config, LayerStore)> {
     );
     registry.insert("terminal-pi".to_string(), terminal_pi_layer);
     registry.insert("app-launcher".to_string(), app_launcher_layer);
+    registry.insert("vlc".to_string(), vlc_layer);
     registry.insert(
         "browser-tabs-overlay".to_string(),
         browser_tabs_overlay_layer,

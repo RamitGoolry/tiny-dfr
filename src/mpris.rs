@@ -17,6 +17,7 @@ pub(crate) struct MediaState {
     pub(crate) art_url: String,
     pub(crate) length_us: f64,
     pub(crate) position_us: f64,
+    pub(crate) rate: f64,
 }
 
 pub(crate) struct MprisClient {
@@ -37,42 +38,29 @@ impl MprisClient {
         }
     }
 
-    pub(crate) fn refresh(&mut self) -> Result<Option<MediaState>> {
+    /// Pick the player to surface. `prefer` is a bus-name prefix (e.g. the
+    /// focused app's MPRIS name); a preferred player wins whenever it has a
+    /// loaded track, even paused and without art.
+    pub(crate) fn refresh(&mut self, prefer: Option<&str>) -> Result<Option<MediaState>> {
         let Some(conn) = &self.conn else {
             return Ok(None);
         };
         let dbus = DBusProxy::new(conn).context("creating DBus proxy")?;
         let names = dbus.list_names().context("listing DBus names")?;
-        let players: Vec<String> = names
+        let states: Vec<MediaState> = names
             .into_iter()
             .map(|name| name.to_string())
             .filter(|name| name.starts_with("org.mpris.MediaPlayer2."))
+            .filter_map(|player| read_player(conn, &player).ok())
             .collect();
 
-        let mut fallback = None;
-        for player in players {
-            let Ok(state) = read_player(conn, &player) else {
-                continue;
-            };
-            if state.status == "Playing" {
-                self.active_player = Some(player);
-                self.active_track_id = (!state.track_id.is_empty()).then(|| state.track_id.clone());
-                return Ok(Some(state));
-            }
-            if fallback.is_none() && !state.art_url.is_empty() && state.length_us > 0.0 {
-                fallback = Some((player, state));
-            }
-        }
-
-        if let Some((player, state)) = fallback {
-            self.active_player = Some(player);
-            self.active_track_id = (!state.track_id.is_empty()).then(|| state.track_id.clone());
-            Ok(Some(state))
-        } else {
-            self.active_player = None;
-            self.active_track_id = None;
-            Ok(None)
-        }
+        let selected = select_player(states, prefer);
+        self.active_player = selected.as_ref().map(|state| state.player.clone());
+        self.active_track_id = selected
+            .as_ref()
+            .filter(|state| !state.track_id.is_empty())
+            .map(|state| state.track_id.clone());
+        Ok(selected)
     }
 
     pub(crate) fn previous(&self) -> Result<()> {
@@ -103,6 +91,31 @@ impl MprisClient {
         Ok(())
     }
 
+    /// Seek the active player relative to its current position.
+    pub(crate) fn seek_by(&self, offset_us: f64) -> Result<()> {
+        let Some(conn) = &self.conn else {
+            return Ok(());
+        };
+        let Some(player) = &self.active_player else {
+            return Ok(());
+        };
+        let proxy = player_proxy(conn, player)?;
+        proxy.call::<_, _, ()>("Seek", &(offset_us as i64,))?;
+        Ok(())
+    }
+
+    pub(crate) fn set_rate(&self, rate: f64) -> Result<()> {
+        let Some(conn) = &self.conn else {
+            return Ok(());
+        };
+        let Some(player) = &self.active_player else {
+            return Ok(());
+        };
+        let proxy = player_proxy(conn, player)?;
+        proxy.set_property("Rate", rate)?;
+        Ok(())
+    }
+
     fn call_active(&self, method: &str) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
@@ -114,6 +127,28 @@ impl MprisClient {
         proxy.call::<_, _, ()>(method, &())?;
         Ok(())
     }
+}
+
+/// Choose which player to surface: a preferred player with a loaded track, else
+/// the first `Playing` one, else the first paused one with art and a length.
+fn select_player(states: Vec<MediaState>, prefer: Option<&str>) -> Option<MediaState> {
+    let mut playing = None;
+    let mut preferred = None;
+    let mut fallback = None;
+    for state in states {
+        let has_track = !state.title.is_empty() || state.length_us > 0.0;
+        if preferred.is_none()
+            && has_track
+            && prefer.is_some_and(|prefix| state.player.starts_with(prefix))
+        {
+            preferred = Some(state);
+        } else if playing.is_none() && state.status == "Playing" {
+            playing = Some(state);
+        } else if fallback.is_none() && !state.art_url.is_empty() && state.length_us > 0.0 {
+            fallback = Some(state);
+        }
+    }
+    preferred.or(playing).or(fallback)
 }
 
 fn player_proxy(conn: &Connection, player: &str) -> Result<Proxy<'static>> {
@@ -130,6 +165,7 @@ fn read_player(conn: &Connection, player: &str) -> Result<MediaState> {
     let proxy = player_proxy(conn, player)?;
     let status: String = proxy.get_property("PlaybackStatus").unwrap_or_default();
     let position_us: i64 = proxy.get_property("Position").unwrap_or_default();
+    let rate: f64 = proxy.get_property("Rate").unwrap_or(1.0);
     let metadata: HashMap<String, OwnedValue> = proxy.get_property("Metadata").unwrap_or_default();
     let track_id = metadata
         .get("mpris:trackid")
@@ -157,5 +193,56 @@ fn read_player(conn: &Connection, player: &str) -> Result<MediaState> {
         art_url,
         length_us: length_us.max(0) as f64,
         position_us: position_us.max(0) as f64,
+        rate,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(player: &str, status: &str, art: &str, length_us: f64) -> MediaState {
+        MediaState {
+            player: player.to_string(),
+            status: status.to_string(),
+            title: "t".to_string(),
+            art_url: art.to_string(),
+            length_us,
+            rate: 1.0,
+            ..MediaState::default()
+        }
+    }
+
+    #[test]
+    fn prefers_focused_player_even_when_paused_without_art() {
+        let states = vec![
+            state(
+                "org.mpris.MediaPlayer2.spotify",
+                "Playing",
+                "file:///a.png",
+                1.0,
+            ),
+            state("org.mpris.MediaPlayer2.vlc.instance42", "Paused", "", 1.0),
+        ];
+        let picked = select_player(states, Some("org.mpris.MediaPlayer2.vlc")).unwrap();
+        assert_eq!(picked.player, "org.mpris.MediaPlayer2.vlc.instance42");
+    }
+
+    #[test]
+    fn preferred_player_without_track_falls_back_to_playing() {
+        let mut idle = state("org.mpris.MediaPlayer2.vlc", "Stopped", "", 0.0);
+        idle.title.clear();
+        let states = vec![
+            idle,
+            state("org.mpris.MediaPlayer2.spotify", "Playing", "", 1.0),
+        ];
+        let picked = select_player(states, Some("org.mpris.MediaPlayer2.vlc")).unwrap();
+        assert_eq!(picked.player, "org.mpris.MediaPlayer2.spotify");
+    }
+
+    #[test]
+    fn without_preference_paused_player_needs_art() {
+        let states = vec![state("org.mpris.MediaPlayer2.vlc", "Paused", "", 1.0)];
+        assert!(select_player(states, None).is_none());
+    }
 }

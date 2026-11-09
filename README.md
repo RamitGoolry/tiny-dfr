@@ -83,6 +83,19 @@ the packaged executable `zen-browser` and icon
 Custom layers can use `{ BrowserTabs = "active" }`; the old `ChromiumTabs` key is
 still accepted as an alias.
 
+## VLC
+
+When a `vlc` window is focused, the center of the bar shows the `vlc` layer: the
+now-playing widget (art, scrubber, previous/play/next), ±10s skip, a playback
+speed button cycling 1× → 1.25× → 1.5× → 2×, and subtitle-track, audio-track and
+fullscreen toggles. While VLC is focused its player is shown even when paused or
+without cover art.
+
+Transport, skip and speed go over VLC's MPRIS interface (enabled by default; for
+`cvlc` pass `--control dbus`). The subtitle, audio-track and fullscreen buttons
+send VLC's default hotkeys (`v`, `b`, `f`) to the focused window, so they stop
+working if you rebind those keys in VLC's hotkey preferences.
+
 ## License
 
 tiny-dfr is licensed under the MIT license, as included in the [LICENSE](LICENSE) file.
