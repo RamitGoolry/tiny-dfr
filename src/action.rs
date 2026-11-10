@@ -29,6 +29,10 @@ pub(crate) enum Action {
     MediaNext,
     /// Seek the active MPRIS player to an absolute position in microseconds.
     MediaSeek(f64),
+    /// Seek the active MPRIS player relative to its position, in microseconds.
+    MediaSeekBy(f64),
+    /// Step the active MPRIS player's playback rate to the next preset.
+    MediaCycleRate,
     /// Activate a browser tab through the currently selected protocol backend.
     BrowserActivateTab(String),
     /// Launch an app command through the compositor.

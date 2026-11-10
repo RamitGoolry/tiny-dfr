@@ -54,6 +54,10 @@ const TERMINAL_NVIM_DB_LAYER: &str = "terminal-nvim-db";
 const TERMINAL_NVIM_DB_CONNECTIONS_LAYER: &str = "terminal-nvim-db-connections";
 const TERMINAL_PI_LAYER: &str = "terminal-pi";
 const APP_LAUNCHER_LAYER: &str = "app-launcher";
+const VLC_LAYER: &str = "vlc";
+const VLC_MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.vlc";
+/// Playback rates the VLC speed button steps through.
+const MEDIA_RATES: [f64; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
 
 pub(crate) struct AppGeometry {
     pub(crate) width: u16,
@@ -105,6 +109,16 @@ fn media_is_browser(player: &str) -> bool {
         || player.contains("chrome")
         || player.contains("firefox")
         || player.contains("zen")
+}
+
+/// The preset after `rate`, wrapping to the first; an off-preset rate snaps to
+/// the next preset above it.
+fn next_media_rate(rate: f64) -> f64 {
+    MEDIA_RATES
+        .iter()
+        .copied()
+        .find(|preset| *preset > rate + 0.01)
+        .unwrap_or(MEDIA_RATES[0])
 }
 
 fn supplement_media_timing(media: &mut MediaState, timing: Option<BrowserMediaTiming>) {
@@ -234,6 +248,9 @@ impl App {
             .expect("built-in Store key must be valid");
         runtime
             .set(key::MEDIA_ACTIVE_POSITION, Value::Number(0.0))
+            .expect("built-in Store key must be valid");
+        runtime
+            .set(key::MEDIA_ACTIVE_RATE, Value::Number(1.0))
             .expect("built-in Store key must be valid");
         runtime
             .set(key::BROWSER_MEDIA_ACTIVE, Value::Bool(false))
@@ -420,7 +437,8 @@ impl App {
     }
 
     fn refresh_media(&mut self) -> Result<()> {
-        if let Some(mut media) = self.mpris.refresh()? {
+        let prefer = self.is_vlc_focused().then_some(VLC_MPRIS_PREFIX);
+        if let Some(mut media) = self.mpris.refresh(prefer)? {
             if media_is_browser(&media.player) {
                 let timing = self
                     .browser
@@ -446,6 +464,8 @@ impl App {
                 .set(key::MEDIA_ACTIVE_LENGTH, Value::Number(0.0))?;
             self.runtime
                 .set(key::MEDIA_ACTIVE_POSITION, Value::Number(0.0))?;
+            self.runtime
+                .set(key::MEDIA_ACTIVE_RATE, Value::Number(1.0))?;
             self.runtime
                 .set(key::BROWSER_MEDIA_ACTIVE, Value::Bool(false))?;
         }
@@ -499,6 +519,8 @@ impl App {
             .set(key::MEDIA_ACTIVE_LENGTH, Value::Number(media.length_us))?;
         self.runtime
             .set(key::MEDIA_ACTIVE_POSITION, Value::Number(media.position_us))?;
+        self.runtime
+            .set(key::MEDIA_ACTIVE_RATE, Value::Number(media.rate))?;
         self.runtime
             .set(key::BROWSER_MEDIA_ACTIVE, Value::Bool(browser_media_active))?;
         Ok(())
@@ -1144,6 +1166,11 @@ impl App {
                         .registry
                         .contains_key(TERMINAL_PI_LAYER)
                         .then_some(TERMINAL_PI_LAYER)
+                } else if self.is_vlc_focused() {
+                    self.store
+                        .registry
+                        .contains_key(VLC_LAYER)
+                        .then_some(VLC_LAYER)
                 } else if self.is_browser_focused() {
                     if self.browser_media_on_focused_tab() {
                         self.store
@@ -1193,6 +1220,10 @@ impl App {
 
     fn is_browser_focused(&self) -> bool {
         self.focused_browser_kind().is_some()
+    }
+
+    fn is_vlc_focused(&self) -> bool {
+        self.focused_class_lower().contains("vlc")
     }
 
     fn is_ghostty_focused(&self) -> bool {
@@ -1284,7 +1315,7 @@ impl App {
             && !self.browser_media_on_focused_tab()
             && !matches!(
                 self.center_layer(),
-                Some(MEDIA_ACTIVE_LAYER) | Some(MEDIA_OVERLAY_LAYER)
+                Some(MEDIA_ACTIVE_LAYER) | Some(MEDIA_OVERLAY_LAYER) | Some(VLC_LAYER)
             )
     }
 
@@ -1681,6 +1712,15 @@ impl App {
                 self.runtime
                     .set(key::MEDIA_ACTIVE_POSITION, Value::Number(position_us))?;
             }
+            Action::MediaSeekBy(offset_us) => {
+                self.mpris.seek_by(offset_us)?;
+                self.refresh_media()?;
+            }
+            Action::MediaCycleRate => {
+                let rate = self.runtime.number(key::MEDIA_ACTIVE_RATE).unwrap_or(1.0);
+                self.mpris.set_rate(next_media_rate(rate))?;
+                self.refresh_media()?;
+            }
             Action::BrowserActivateTab(id) => {
                 self.browser.activate_tab(&id)?;
                 self.refresh_browser_tabs(true)?;
@@ -1800,5 +1840,20 @@ impl App {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_rate_cycles_through_presets() {
+        assert_eq!(next_media_rate(1.0), 1.25);
+        assert_eq!(next_media_rate(1.5), 1.75);
+        assert_eq!(next_media_rate(1.75), 2.0);
+        assert_eq!(next_media_rate(2.0), 1.0);
+        assert_eq!(next_media_rate(1.1), 1.25);
+        assert_eq!(next_media_rate(3.0), 1.0);
     }
 }

@@ -416,6 +416,128 @@ impl ButtonBackend for PiWorkflowModeButton {
     }
 }
 
+/// Seeks the active MPRIS player by a fixed offset (e.g. ±10s).
+pub(crate) struct MediaSeekButton {
+    icon: ButtonImage,
+    icon_width: f64,
+    icon_height: f64,
+    offset_us: f64,
+}
+
+impl MediaSeekButton {
+    pub(crate) fn new(icon: &str, offset_us: f64) -> Result<MediaSeekButton> {
+        Ok(MediaSeekButton {
+            icon: try_load_image(icon, None::<&str>, DEFAULT_ICON_SIZE, DEFAULT_ICON_SIZE)?,
+            icon_width: DEFAULT_ICON_SIZE as f64,
+            icon_height: DEFAULT_ICON_SIZE as f64,
+            offset_us,
+        })
+    }
+}
+
+impl ButtonBackend for MediaSeekButton {
+    fn draw_content(&self, c: &Context, r: &Region, _store: &Store) {
+        render_centered_image(c, r, &self.icon, self.icon_width, self.icon_height);
+    }
+
+    fn on_press(&mut self, _store: &Store) -> Option<Action> {
+        Some(Action::MediaSeekBy(self.offset_us))
+    }
+
+    fn on_release(&mut self, _store: &Store) -> Option<Action> {
+        None
+    }
+}
+
+/// Shows the active MPRIS player's playback rate and steps it on press.
+pub(crate) struct MediaRateButton {
+    icon: ButtonImage,
+    icon_width: f64,
+    icon_height: f64,
+}
+
+impl MediaRateButton {
+    pub(crate) fn new() -> Result<MediaRateButton> {
+        let icon_size = 34;
+        Ok(MediaRateButton {
+            icon: try_load_image("speed", None::<&str>, icon_size, icon_size)?,
+            icon_width: icon_size as f64,
+            icon_height: icon_size as f64,
+        })
+    }
+}
+
+fn format_rate(rate: f64) -> String {
+    let rate = (rate * 100.0).round() / 100.0;
+    format!("{rate}×")
+}
+
+impl ButtonBackend for MediaRateButton {
+    fn draw_content(&self, c: &Context, r: &Region, store: &Store) {
+        let label = format_rate(store.number(key::MEDIA_ACTIVE_RATE).unwrap_or(1.0));
+        c.save().unwrap();
+        c.set_font_size(24.0);
+        let gap = 6.0;
+        let extents = c.text_extents(&label).unwrap();
+        let total_width = self.icon_width + gap + extents.width();
+        let icon_x = r.left + (r.width / 2.0 - total_width / 2.0).round();
+        let icon_region = Region {
+            left: icon_x,
+            width: self.icon_width,
+            height: r.height,
+            y_shift: r.y_shift,
+        };
+        render_centered_image(
+            c,
+            &icon_region,
+            &self.icon,
+            self.icon_width,
+            self.icon_height,
+        );
+        let text_x = icon_x + self.icon_width + gap - extents.x_bearing();
+        let text_y = r.y_shift
+            + (r.height as f64 / 2.0 - extents.height() / 2.0 - extents.y_bearing()).round();
+        c.move_to(text_x, text_y);
+        c.show_text(&label).unwrap();
+        c.restore().unwrap();
+    }
+
+    fn on_press(&mut self, _store: &Store) -> Option<Action> {
+        Some(Action::MediaCycleRate)
+    }
+
+    fn on_release(&mut self, _store: &Store) -> Option<Action> {
+        None
+    }
+
+    fn needs_redraw(&self, store: &Store) -> bool {
+        store.is_dirty(key::MEDIA_ACTIVE_RATE).unwrap_or(false)
+    }
+}
+
+fn render_centered_image(
+    c: &Context,
+    r: &Region,
+    image: &ButtonImage,
+    icon_width: f64,
+    icon_height: f64,
+) {
+    let x = r.left + (r.width / 2.0 - icon_width / 2.0).round();
+    let y = r.y_shift + ((r.height as f64 - icon_height) / 2.0).round();
+    match image {
+        ButtonImage::Svg(svg) => {
+            svg.render_document(c, &Rectangle::new(x, y, icon_width, icon_height))
+                .unwrap();
+        }
+        ButtonImage::Bitmap(surf) => {
+            c.set_source_surface(surf, x, y).unwrap();
+            c.rectangle(x, y, icon_width, icon_height);
+            c.fill().unwrap();
+        }
+        ButtonImage::Text(_) => {}
+    }
+}
+
 impl KeyButton {
     pub(crate) fn new_text(
         text: String,

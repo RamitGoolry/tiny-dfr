@@ -1,17 +1,20 @@
 use anyhow::Result;
 use cairo::{Context, ImageSurface};
 use drm::control::ClipRect;
-use std::{fs::File, path::Path};
+use image::{imageops::FilterType, ImageReader};
 
 use crate::action::Action;
 use crate::config::Config;
 use crate::store::{key, Store};
+use crate::widgets::browser_tabs::rgba_to_cairo_surface;
 use crate::widgets::Region;
 
 const ART_FRAC: f64 = 0.84;
 const CONTROL_FRAC: f64 = 0.34;
 const GAP: f64 = 14.0;
 const CONTROL_GAP: f64 = 2.0;
+/// Album art is decoded once per URL and downscaled to this edge length.
+const ART_CACHE_PX: u32 = 128;
 
 #[derive(Clone, Copy)]
 enum MediaPress {
@@ -24,6 +27,11 @@ enum MediaPress {
 pub(crate) struct MediaWidget {
     pub(crate) changed: bool,
     active: Option<MediaPress>,
+    /// The art URL last decoded, and its surface (None when it failed to load).
+    art: Option<(String, Option<ImageSurface>)>,
+    /// When set, touching the scrubber opens this layer (a wider scrubber)
+    /// instead of seeking in place.
+    expand_layer: Option<String>,
 }
 
 impl MediaWidget {
@@ -31,6 +39,16 @@ impl MediaWidget {
         MediaWidget {
             changed: true,
             active: None,
+            art: None,
+            expand_layer: None,
+        }
+    }
+
+    /// A compact widget whose scrubber opens `layer` rather than seeking.
+    pub(crate) fn expanding_to(layer: impl Into<String>) -> MediaWidget {
+        MediaWidget {
+            expand_layer: Some(layer.into()),
+            ..MediaWidget::new()
         }
     }
 
@@ -44,6 +62,13 @@ impl MediaWidget {
     }
 
     pub(crate) fn on_press(&mut self, x: f64, region: &Region, store: &Store) -> Option<Action> {
+        // The whole progress area — timestamp label and scrubber — expands.
+        if let Some(layer) = &self.expand_layer {
+            let (_, (left, right), _) = self.layout(region);
+            if x >= left && x <= right {
+                return Some(Action::PushLayer(layer.clone()));
+            }
+        }
         if self.is_in_scrub_well(x, region, store) {
             if let Some(seek) = self.seek_from_x(x, region, store) {
                 self.active = Some(MediaPress::Scrubber);
@@ -180,28 +205,33 @@ impl MediaWidget {
         }
     }
 
-    fn draw_art(&self, c: &Context, region: &Region, art_size: f64, store: &Store) -> Result<()> {
+    fn draw_art(
+        &mut self,
+        c: &Context,
+        region: &Region,
+        art_size: f64,
+        store: &Store,
+    ) -> Result<()> {
         let x = region.left;
         let y = (region.height as f64 - art_size) / 2.0 + region.y_shift;
-        let path = store
-            .text(key::MEDIA_ACTIVE_ART_URL)
-            .ok()
-            .and_then(file_url_to_path);
-        if let Some(path) = path {
-            if let Ok(surface) = load_png(&path) {
-                c.save()?;
-                rounded_rect(c, x, y, art_size, art_size, 10.0);
-                c.clip();
-                c.translate(x, y);
-                c.scale(
-                    art_size / surface.width() as f64,
-                    art_size / surface.height() as f64,
-                );
-                c.set_source_surface(surface, 0.0, 0.0)?;
-                c.paint()?;
-                c.restore()?;
-                return Ok(());
-            }
+        let url = store.text(key::MEDIA_ACTIVE_ART_URL).unwrap_or("");
+        if self.art.as_ref().map(|(cached, _)| cached.as_str()) != Some(url) {
+            let surface = file_url_to_path(url).and_then(|path| load_art(&path).ok());
+            self.art = Some((url.to_string(), surface));
+        }
+        if let Some((_, Some(surface))) = &self.art {
+            c.save()?;
+            rounded_rect(c, x, y, art_size, art_size, 10.0);
+            c.clip();
+            c.translate(x, y);
+            c.scale(
+                art_size / surface.width() as f64,
+                art_size / surface.height() as f64,
+            );
+            c.set_source_surface(surface, 0.0, 0.0)?;
+            c.paint()?;
+            c.restore()?;
+            return Ok(());
         }
         c.set_source_rgb(0.16, 0.16, 0.18);
         rounded_rect(c, x, y, art_size, art_size, 10.0);
@@ -399,13 +429,39 @@ fn format_time(seconds: u64, with_hours: bool) -> String {
     }
 }
 
+/// `file://` URL to a filesystem path, percent-decoding escapes (VLC escapes
+/// spaces and non-ASCII in its art cache paths).
 fn file_url_to_path(url: &str) -> Option<String> {
-    url.strip_prefix("file://").map(|path| path.to_string())
+    let encoded = url.strip_prefix("file://")?.as_bytes();
+    let mut out = Vec::with_capacity(encoded.len());
+    let mut i = 0;
+    while i < encoded.len() {
+        let hex = encoded
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (encoded[i], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
-fn load_png(path: &str) -> Result<ImageSurface> {
-    let mut file = File::open(Path::new(path))?;
-    Ok(ImageSurface::create_from_png(&mut file)?)
+/// Decode PNG/JPEG art and downscale it to the cache size.
+fn load_art(path: &str) -> Result<ImageSurface> {
+    let image = ImageReader::open(path)?
+        .with_guessed_format()?
+        .decode()?
+        .resize(ART_CACHE_PX, ART_CACHE_PX, FilterType::Triangle)
+        .into_rgba8();
+    rgba_to_cairo_surface(image.as_raw(), image.width(), image.height())
 }
 
 fn rounded_rect(c: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
@@ -428,4 +484,19 @@ fn rounded_rect(c: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
     c.arc(x + r, y + h - r, r, 90f64.to_radians(), 180f64.to_radians());
     c.arc(x + r, y + r, r, 180f64.to_radians(), 270f64.to_radians());
     c.close_path();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_url_to_path_percent_decodes() {
+        assert_eq!(
+            file_url_to_path("file:///home/u/.cache/vlc/art/My%20Album/art.jpg").as_deref(),
+            Some("/home/u/.cache/vlc/art/My Album/art.jpg")
+        );
+        assert_eq!(file_url_to_path("https://x/a.png"), None);
+        assert_eq!(file_url_to_path("file:///a%2").as_deref(), Some("/a%2"));
+    }
 }

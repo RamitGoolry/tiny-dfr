@@ -23,6 +23,7 @@ pub(crate) mod key {
     pub(crate) const MEDIA_ACTIVE_ART_URL: &str = "media.active.art_url";
     pub(crate) const MEDIA_ACTIVE_LENGTH: &str = "media.active.length";
     pub(crate) const MEDIA_ACTIVE_POSITION: &str = "media.active.position";
+    pub(crate) const MEDIA_ACTIVE_RATE: &str = "media.active.rate";
     pub(crate) const BROWSER_MEDIA_ACTIVE: &str = "browser.media.active";
     pub(crate) const BROWSER_TABS_AVAILABLE: &str = "browser.tabs.available";
     pub(crate) const BROWSER_TABS_JSON: &str = "browser.tabs.json";
