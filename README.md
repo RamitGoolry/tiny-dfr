@@ -87,7 +87,7 @@ still accepted as an alias.
 
 When a `vlc` window is focused, the center of the bar shows the `vlc` layer: the
 now-playing widget (art, scrubber, previous/play/next), ±10s skip, a playback
-speed button cycling 1× → 1.25× → 1.5× → 2×, and subtitle-track, audio-track and
+speed button cycling 1× → 1.25× → 1.5× → 1.75× → 2×, and subtitle-track, audio-track and
 fullscreen toggles. Tapping the compact scrubber opens the full-width media
 overlay for precise scrubbing (× closes it). While VLC is focused its player is
 shown even when paused or without cover art.

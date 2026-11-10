@@ -57,7 +57,7 @@ const APP_LAUNCHER_LAYER: &str = "app-launcher";
 const VLC_LAYER: &str = "vlc";
 const VLC_MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.vlc";
 /// Playback rates the VLC speed button steps through.
-const MEDIA_RATES: [f64; 4] = [1.0, 1.25, 1.5, 2.0];
+const MEDIA_RATES: [f64; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
 
 pub(crate) struct AppGeometry {
     pub(crate) width: u16,
@@ -1850,7 +1850,8 @@ mod tests {
     #[test]
     fn media_rate_cycles_through_presets() {
         assert_eq!(next_media_rate(1.0), 1.25);
-        assert_eq!(next_media_rate(1.5), 2.0);
+        assert_eq!(next_media_rate(1.5), 1.75);
+        assert_eq!(next_media_rate(1.75), 2.0);
         assert_eq!(next_media_rate(2.0), 1.0);
         assert_eq!(next_media_rate(1.1), 1.25);
         assert_eq!(next_media_rate(3.0), 1.0);
