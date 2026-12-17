@@ -38,17 +38,25 @@ setup-udev:
     sudo usermod -aG input "$USER"
     @echo "added $USER to 'input' — log out/in (or reboot) to apply (backlight works now after a daemon restart)"
 
-# Install the remote SSH/tmux/nvim context helper on an SSH host.
-# Usage: just install-remote-helper optimus
-install-remote-helper host:
-    ssh {{host}} 'mkdir -p ~/.local/bin'
-    scp helpers/tiny-dfr-remote-helper {{host}}:.local/bin/tiny-dfr-remote-helper
-    ssh {{host}} 'chmod +x ~/.local/bin/tiny-dfr-remote-helper && ~/.local/bin/tiny-dfr-remote-helper --help >/dev/null'
-    @echo "installed tiny-dfr-remote-helper on {{host}}:~/.local/bin/tiny-dfr-remote-helper"
-
 # First-time (optional): install + enable the systemd user service.
 setup-service:
     mkdir -p ~/.config/systemd/user
     cp share/systemd/tiny-dfr.service ~/.config/systemd/user/
     systemctl --user daemon-reload
     systemctl --user enable --now tiny-dfr
+
+# Render every bar state to PNGs (2170x60, like the device) for design review.
+# Usage: just preview [dir]
+preview dir="target/preview":
+    rm -rf {{absolute_path(dir)}}
+    TINY_DFR_PREVIEW_DIR={{absolute_path(dir)}} cargo test --release render_all_scenes -- --ignored --nocapture
+    @echo ">> wrote {{dir}}/*.png (see {{dir}}/index.txt)"
+
+# Capture the real bar from the running daemon (target/screenshots/).
+# Usage: just shot [name]
+shot name="bar":
+    scripts/bar-shot {{name}}
+
+# Focus each open app in turn and capture its real bar; focus is restored.
+shot-tour:
+    scripts/bar-shot --tour

@@ -1,10 +1,22 @@
 use crate::fonts::{FontConfig, Pattern};
 use crate::function_layer::FunctionLayer;
 use crate::layer::LayerStore;
+use crate::t3code::T3Decision;
 use crate::widgets::button::KeyButton;
+use crate::store::key;
+use crate::widgets::global::{LevelButton, NowPlayingButton, TabsButton};
+use crate::DEFAULT_ICON_SIZE;
+use crate::widgets::status::{
+    DapStatus, DbStatus, DiagnosticsButton, HomeBattery, HomeClock, NvimStatus, TestStatus,
+};
+use crate::theme;
+use crate::widgets::t3code::{
+    T3ApprovalButton, T3ApprovalOrigin, T3ApprovalSummary, T3OpenRequestButton, T3Gauge, T3GaugeSource, T3InteractionModeButton,
+    T3ModelButton, T3RuntimeModeButton, T3StopButton, T3UsageButton, T3DiffButton,
+};
 use crate::widgets::{
     BrightnessSlider, Button, Cell, DapContinuePauseButton, DbuiConnectionsWidget, KbdIllumSlider,
-    MediaRateButton, MediaSeekButton, MediaWidget, PiModelButton, PiThinkingButton,
+    MediaRateButton, MediaWidget, PiModelButton, PiThinkingButton,
     PiWorkflowModeButton, VolumeSlider, Widget,
 };
 use anyhow::{anyhow, Context, Result};
@@ -24,8 +36,6 @@ use std::{
 };
 
 const USER_CFG_REL_PATH: &str = ".config/tiny-dfr/config.toml";
-/// How far the VLC layer's skip buttons jump, in microseconds.
-const VLC_SKIP_US: f64 = 10_000_000.0;
 
 fn user_cfg_path() -> Option<PathBuf> {
     env::var_os("HOME").map(|home| PathBuf::from(home).join(USER_CFG_REL_PATH))
@@ -140,7 +150,7 @@ fn require<T>(value: Option<T>, key: &str) -> Result<T> {
     value.ok_or_else(|| anyhow!("config is missing required key `{key}`"))
 }
 
-fn load_font(name: &str) -> Result<FontFace> {
+pub(crate) fn load_font(name: &str) -> Result<FontFace> {
     let fontconfig = FontConfig::new();
     let mut pattern = Pattern::new(name);
     fontconfig.perform_substitutions(&mut pattern);
@@ -156,13 +166,13 @@ fn load_font(name: &str) -> Result<FontFace> {
     FontFace::create_from_ft(&face).map_err(|e| anyhow!("creating cairo font face: {e}"))
 }
 
-/// A one-cell icon button that sends `keys` to the focused window.
-fn icon_key_cell(icon: &str, keys: Vec<Key>) -> Result<Cell> {
+/// A text button that opens (`push`) or closes (`pop`) a full-bar overlay.
+fn text_layer_cell(text: &str, push_layer: Option<&str>, stretch: usize) -> Result<Cell> {
     let cfg = ButtonConfig {
-        icon: Some(icon.into()),
-        text: None,
+        icon: None,
+        text: Some(text.into()),
         theme: None,
-        action: keys,
+        action: Vec::new(),
         stretch: None,
         time: None,
         locale: None,
@@ -173,16 +183,196 @@ fn icon_key_cell(icon: &str, keys: Vec<Key>) -> Result<Cell> {
         icon_width: None,
         icon_height: None,
         open_layer: None,
-        push_layer: None,
-        pop_layer: None,
+        push_layer: push_layer.map(str::to_string),
+        pop_layer: push_layer.is_none().then_some(true),
     };
     Ok(Cell {
-        stretch: 1,
+        stretch,
+        fixed: 0,
         widget: Widget::Button(Button::from_config(cfg)?),
     })
 }
 
-fn load_config() -> Result<(Config, LayerStore)> {
+/// Width of every overlay's close key, so × sits in the same place.
+const CLOSE_WIDTH: i32 = 110;
+
+/// The × that closes an overlay: one fixed size, always at the overlay's
+/// left edge (where Apple put the close key of an expanded control).
+/// Launcher key width: six of these, the clock and the battery fit the
+/// home bar even with the double-width now-playing key on the right.
+const LAUNCHER_KEY_PX: i32 = 158;
+/// The Neovim layers' leading context well and trailing Stop key.
+const NVIM_STATUS_PX: i32 = 290;
+const NVIM_STOP_PX: i32 = 110;
+
+fn close_cell() -> Result<Cell> {
+    let mut cell = text_layer_cell("×", None, 1)?;
+    cell.fixed = CLOSE_WIDTH;
+    Ok(cell)
+}
+
+/// A layer built from config buttons, closed by a standard × key.
+fn overlay_layer(cfg: Vec<ButtonConfig>) -> Result<FunctionLayer> {
+    let mut cells = cfg
+        .into_iter()
+        .map(|cfg| {
+            Ok(Cell {
+                stretch: cfg.stretch.unwrap_or(1).max(1),
+                fixed: 0,
+                widget: Widget::from_config(cfg)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    cells.insert(0, close_cell()?);
+    FunctionLayer::from_cells(cells)
+}
+
+fn button_cell(backend: impl crate::widgets::ButtonBackend + 'static, stretch: usize) -> Cell {
+    Cell {
+        stretch,
+        fixed: 0,
+        widget: Widget::Button(Button::new(Box::new(backend))),
+    }
+}
+
+fn gauge_cell(source: T3GaugeSource, stretch: usize) -> Cell {
+    Cell {
+        stretch,
+        fixed: 0,
+        widget: Widget::Indicator(Box::new(T3Gauge::new(source))),
+    }
+}
+
+/// A button of a fixed pixel width.
+fn fixed_cell(backend: impl crate::widgets::ButtonBackend + 'static, px: i32) -> Cell {
+    Cell {
+        stretch: 0,
+        fixed: px,
+        widget: Widget::Button(Button::new(Box::new(backend))),
+    }
+}
+
+/// Space between groups of keys: with the key spacing either side it makes
+/// the 32 px group gap.
+/// A smaller group gap (24 px in all) for the densest rows: a negative
+/// width pulls the two standard spacings in.
+fn tight_gap() -> Cell {
+    Cell {
+        stretch: 0,
+        fixed: -8,
+        widget: Widget::Spacer,
+    }
+}
+
+/// Fuses the cells either side into one segmented control.
+fn joint() -> Cell {
+    Cell {
+        stretch: 0,
+        fixed: 0,
+        widget: Widget::Joint,
+    }
+}
+
+fn group_gap() -> Cell {
+    Cell {
+        stretch: 0,
+        fixed: 1,
+        widget: Widget::Spacer,
+    }
+}
+
+/// T3 Code, while its window is focused: run state / Stop, plan mode,
+/// permission mode, model, context and usage-limit gauges, and a button for
+/// the shortcut overlay.
+fn t3code_layer() -> Result<FunctionLayer> {
+    FunctionLayer::from_cells(vec![
+        button_cell(T3StopButton::default(), 3),
+        button_cell(T3RuntimeModeButton, 4),
+        button_cell(T3ModelButton, 4),
+        button_cell(T3UsageButton, 6),
+        group_gap(),
+        button_cell(T3DiffButton::new(), 4),
+        // Familiar glyphs, no captions: new thread, terminal, then the left
+        // sidebar and right panel as one segmented pair.
+        icon_key_cell("t3_new", vec![Key::LeftCtrl, Key::N], 2)?,
+        icon_key_cell("t3_terminal", vec![Key::LeftCtrl, Key::J], 2)?,
+        icon_key_cell("t3_sidebar", vec![Key::LeftCtrl, Key::B], 2)?,
+        joint(),
+        icon_key_cell("t3_right_panel", vec![Key::LeftCtrl, Key::LeftAlt, Key::B], 2)?,
+        text_layer_cell("•••", Some("t3code-keys"), 2)?,
+    ])
+    .context("building the t3code layer")
+}
+
+/// T3 Code keyboard shortcuts (the app's default bindings), as a full-bar
+/// overlay. Keys go to the focused window, so these assume T3 Code is it.
+fn t3code_keys_layer() -> Result<FunctionLayer> {
+    use Key::{LeftBrace, LeftCtrl, LeftShift, RightBrace};
+    // One label size for the whole row, small enough for the longest label in
+    // the narrowest center (while media plays).
+    let key = |icon: &str, label: &str, keys: Vec<Key>| caption_key_cell(icon, label, keys, 2);
+    // Groups: thread, agent, panels.
+    FunctionLayer::from_cells(vec![
+        close_cell()?,
+        key("chevron_left", "Prev thread", vec![LeftCtrl, LeftShift, LeftBrace])?,
+        key("chevron_right", "Next thread", vec![LeftCtrl, LeftShift, RightBrace])?,
+        group_gap(),
+        key("speed", "Effort", vec![LeftCtrl, LeftShift, Key::E])?,
+        button_cell(T3InteractionModeButton::new(), 2),
+        group_gap(),
+        key("t3_files", "Files", vec![LeftCtrl, Key::P])?,
+    ])
+    .context("building the t3code-keys layer")
+}
+
+/// A pending agent approval, shown in place of any app's controls.
+fn t3code_approval_layer() -> Result<FunctionLayer> {
+    FunctionLayer::from_cells(vec![
+        fixed_cell(T3ApprovalOrigin, 248),
+        button_cell(T3ApprovalSummary, 1),
+        fixed_cell(T3ApprovalButton::new(T3Decision::Decline), 112),
+        fixed_cell(T3ApprovalButton::new(T3Decision::Accept), 168),
+        // Standing permission sits well apart from the one-off answers.
+        Cell {
+            stretch: 0,
+            fixed: 24,
+            widget: Widget::Spacer,
+        },
+        fixed_cell(T3ApprovalButton::new(T3Decision::AcceptForSession), 220),
+    ])
+    .context("building the t3code-approval layer")
+}
+
+/// A pending agent question (or sign-in): it needs typing, so the bar shows
+/// the question and a way to jump to it.
+fn t3code_question_layer() -> Result<FunctionLayer> {
+    FunctionLayer::from_cells(vec![
+        fixed_cell(T3ApprovalOrigin, 248),
+        button_cell(T3ApprovalSummary, 17),
+        button_cell(T3OpenRequestButton, 5),
+    ])
+    .context("building the t3code-question layer")
+}
+
+/// An icon-only key that sends `keys`, for glyphs that need no words.
+fn icon_key_cell(icon: &str, keys: Vec<Key>, stretch: usize) -> Result<Cell> {
+    Ok(button_cell(
+        KeyButton::new_icon(icon, None::<&str>, keys, 48, 48, None, None, false)?.with_icon_size(32.0),
+        stretch,
+    ))
+}
+
+/// An icon + caption key that sends `keys`.
+fn caption_key_cell(icon: &str, caption: &str, keys: Vec<Key>, stretch: usize) -> Result<Cell> {
+    Ok(button_cell(
+        KeyButton::new_icon(icon, None::<&str>, keys, 48, 48, None, None, false)?
+            .with_icon_size(30.0)
+            .with_caption(caption),
+        stretch,
+    ))
+}
+
+pub(crate) fn load_config() -> Result<(Config, LayerStore)> {
     let base_str = read_to_string("/usr/share/tiny-dfr/config.toml")
         .context("reading /usr/share/tiny-dfr/config.toml")?;
     let mut base = toml::from_str::<ConfigProxy>(&base_str)
@@ -247,101 +437,23 @@ fn load_config() -> Result<(Config, LayerStore)> {
         pop_layer: None,
     }])
     .context("building the global-left layer")?;
-    let volume_button = ButtonConfig {
-        icon: Some("volume_up".into()),
-        text: None,
-        theme: None,
-        action: Vec::new(),
-        stretch: None,
-        time: None,
-        locale: None,
-        launch: None,
-        battery: None,
-        media: None,
-        browser_tabs: None,
-        icon_width: None,
-        icon_height: None,
-        open_layer: Some("volume".into()),
-        push_layer: None,
-        pop_layer: None,
+    let volume = || button_cell(LevelButton::new("volume_up", key::AUDIO_VOLUME, "volume"), 1);
+    let brightness = || {
+        button_cell(
+            LevelButton::new("brightness_high", key::HARDWARE_BRIGHTNESS, "brightness"),
+            1,
+        )
     };
-    let brightness_button = ButtonConfig {
-        icon: Some("brightness_high".into()),
-        text: None,
-        theme: None,
-        action: Vec::new(),
-        stretch: None,
-        time: None,
-        locale: None,
-        launch: None,
-        battery: None,
-        media: None,
-        browser_tabs: None,
-        icon_width: None,
-        icon_height: None,
-        open_layer: Some("brightness".into()),
-        push_layer: None,
-        pop_layer: None,
-    };
-    let global_right_layer = FunctionLayer::with_config(vec![volume_button, brightness_button])
+    let global_right_layer = FunctionLayer::from_cells(vec![volume(), brightness()])
         .context("building the global-right layer")?;
-    let global_right_media_layer = FunctionLayer::with_config(vec![
-        ButtonConfig {
-            icon: Some("play_pause".into()),
-            text: None,
-            theme: None,
-            action: Vec::new(),
-            stretch: None,
-            time: None,
-            locale: None,
-            launch: None,
-            battery: None,
-            media: None,
-            browser_tabs: None,
-            icon_width: None,
-            icon_height: None,
-            open_layer: None,
-            push_layer: Some("media-overlay".into()),
-            pop_layer: None,
-        },
-        ButtonConfig {
-            icon: Some("volume_up".into()),
-            text: None,
-            theme: None,
-            action: Vec::new(),
-            stretch: None,
-            time: None,
-            locale: None,
-            launch: None,
-            battery: None,
-            media: None,
-            browser_tabs: None,
-            icon_width: None,
-            icon_height: None,
-            open_layer: Some("volume".into()),
-            push_layer: None,
-            pop_layer: None,
-        },
-        ButtonConfig {
-            icon: Some("brightness_high".into()),
-            text: None,
-            theme: None,
-            action: Vec::new(),
-            stretch: None,
-            time: None,
-            locale: None,
-            launch: None,
-            battery: None,
-            media: None,
-            browser_tabs: None,
-            icon_width: None,
-            icon_height: None,
-            open_layer: Some("brightness".into()),
-            push_layer: None,
-            pop_layer: None,
-        },
-    ])
-    .context("building the global-right-media layer")?;
+    let global_right_media_layer =
+        FunctionLayer::from_cells(vec![
+            button_cell(NowPlayingButton::new(), 2),
+            fixed_cell(crate::widgets::global::MediaPlayPauseButton, 96),
+            Cell { stretch: 0, fixed: 150, ..volume() },
+            Cell { stretch: 0, fixed: 150, ..brightness() },
+        ])
+            .context("building the global-right-media layer")?;
     let media_active_layer = FunctionLayer::with_config(vec![ButtonConfig {
         icon: None,
         text: None,
@@ -361,7 +473,7 @@ fn load_config() -> Result<(Config, LayerStore)> {
         pop_layer: None,
     }])
     .context("building the media-active layer")?;
-    let media_overlay_layer = FunctionLayer::with_config(vec![
+    let media_overlay_layer = overlay_layer(vec![
         ButtonConfig {
             icon: None,
             text: None,
@@ -372,54 +484,50 @@ fn load_config() -> Result<(Config, LayerStore)> {
             locale: None,
             launch: None,
             battery: None,
-            media: Some("active".into()),
+            media: Some("scrub".into()),
             browser_tabs: None,
             icon_width: None,
             icon_height: None,
             open_layer: None,
             push_layer: None,
             pop_layer: None,
-        },
-        ButtonConfig {
-            icon: None,
-            text: Some("×".into()),
-            theme: None,
-            action: Vec::new(),
-            stretch: Some(1),
-            time: None,
-            locale: None,
-            launch: None,
-            battery: None,
-            media: None,
-            browser_tabs: None,
-            icon_width: None,
-            icon_height: None,
-            open_layer: None,
-            push_layer: None,
-            pop_layer: Some(true),
         },
     ])
     .context("building the media-overlay layer")?;
-    let browser_tabs_layer = FunctionLayer::with_config(vec![ButtonConfig {
-        icon: None,
-        text: None,
-        theme: None,
-        action: Vec::new(),
-        stretch: Some(8),
-        time: None,
-        locale: None,
-        launch: None,
-        battery: None,
-        media: None,
-        browser_tabs: Some("active".into()),
-        icon_width: None,
-        icon_height: None,
-        open_layer: None,
-        push_layer: None,
-        pop_layer: None,
-    }])
+    // Browser: back / forward / reload / new tab, then the tab strip.
+    let nav = |icon: &str, keys: Vec<Key>| -> Result<Cell> {
+        let mut cell = button_cell(
+            KeyButton::new_icon(icon, None::<&str>, keys, 48, 48, None, None, false)?
+                .with_icon_size(30.0),
+            1,
+        );
+        cell.fixed = 96;
+        Ok(cell)
+    };
+    // A browser tab playing video: the media row, but Back stays where the
+    // browser row has it, so leaving the video is predictable.
+    let browser_video_layer = FunctionLayer::from_cells(vec![
+        nav("nav_back", vec![Key::LeftAlt, Key::Left])?,
+        Cell {
+            stretch: 1,
+            fixed: 0,
+            widget: Widget::Media(MediaWidget::expanding_to("media-overlay")),
+        },
+    ])
+    .context("building the browser-video layer")?;
+    let browser_tabs_layer = FunctionLayer::from_cells(vec![
+        nav("nav_back", vec![Key::LeftAlt, Key::Left])?,
+        nav("nav_forward", vec![Key::LeftAlt, Key::Right])?,
+        nav("nav_reload", vec![Key::LeftCtrl, Key::R])?,
+        nav("nav_new_tab", vec![Key::LeftCtrl, Key::T])?,
+        Cell {
+            stretch: 1,
+            fixed: 0,
+            widget: Widget::BrowserTabs(crate::widgets::BrowserTabsWidget::new()),
+        },
+    ])
     .context("building the browser-tabs layer")?;
-    let browser_tabs_overlay_layer = FunctionLayer::with_config(vec![
+    let browser_tabs_overlay_layer = overlay_layer(vec![
         ButtonConfig {
             icon: None,
             text: None,
@@ -431,302 +539,354 @@ fn load_config() -> Result<(Config, LayerStore)> {
             launch: None,
             battery: None,
             media: None,
-            browser_tabs: Some("active".into()),
+            browser_tabs: Some("overlay".into()),
             icon_width: None,
             icon_height: None,
             open_layer: None,
             push_layer: None,
             pop_layer: None,
         },
-        ButtonConfig {
-            icon: None,
-            text: Some("×".into()),
-            theme: None,
-            action: Vec::new(),
-            stretch: Some(1),
-            time: None,
-            locale: None,
-            launch: None,
-            battery: None,
-            media: None,
-            browser_tabs: None,
-            icon_width: None,
-            icon_height: None,
-            open_layer: None,
-            push_layer: None,
-            pop_layer: Some(true),
-        },
     ])
     .context("building the browser-tabs-overlay layer")?;
-    let mut terminal_nvim_debug_cells = vec![Cell {
+    // Neovim layers: a status cell for context, then icon + caption keys.
+    // Destructive Stop sits last, after a gap.
+    let nvim_key = |icon: &str, caption: &str, action: &str, stretch: usize| -> Result<Cell> {
+        Ok(button_cell(
+            KeyButton::new_nvim_action_icon(icon, action)?
+                .with_icon_size(30.0)
+                .with_caption(caption)
+                .tint(theme::color::TEXT),
+            stretch,
+        ))
+    };
+    let gap = || Cell {
         stretch: 1,
-        widget: Widget::Button(Button::new(Box::new(DapContinuePauseButton::new()?))),
-    }];
-    terminal_nvim_debug_cells.extend(
-        [
-            ("debug_step_over", "dap.step_over"),
-            ("debug_step_into", "dap.step_into"),
-            ("debug_step_out", "dap.step_out"),
-            ("debug_restart", "dap.restart_frame"),
-            ("debug_stop", "dap.terminate"),
-            ("test_bug", "dap.toggle_breakpoint"),
-        ]
-        .into_iter()
-        .map(|(icon, action)| {
-            Ok(Cell {
-                stretch: 1,
-                widget: Widget::Button(Button::new(Box::new(KeyButton::new_nvim_action_icon(
-                    icon, action,
-                )?))),
-            })
+        fixed: 0,
+        widget: Widget::Spacer,
+    };
+    let status = |backend: Box<dyn crate::widgets::IndicatorBackend>, stretch: usize| Cell {
+        stretch,
+        fixed: 0,
+        widget: Widget::Indicator(backend),
+    };
+    // Every Neovim layer starts with the same context well and ends with the
+    // same Stop key, so actions begin and end in the same place.
+    let nvim_status = |backend: Box<dyn crate::widgets::IndicatorBackend>| Cell {
+        stretch: 0,
+        fixed: NVIM_STATUS_PX,
+        widget: Widget::Indicator(backend),
+    };
+    let nvim_stop = |action: &str, width: i32| -> Result<Cell> {
+        Ok(Cell {
+            stretch: 0,
+            fixed: width,
+            widget: Widget::Button(Button::new(Box::new(
+                KeyButton::new_nvim_action_icon("stop_filled", action)?
+                    .commit_on_release()
+                    .with_icon_size(30.0)
+                    .tint(theme::color::RED),
+            ))),
         })
-        .collect::<Result<Vec<_>>>()?,
-    );
-    let terminal_nvim_debug_layer = FunctionLayer::from_cells(terminal_nvim_debug_cells)
-        .context("building the terminal-nvim-debug layer")?;
+    };
+    // Well-known debugger glyphs, no captions: the room goes to stepping
+    // through frames and inspecting values.
+    let nvim_icon_w = |icon: &str, action: &str, weight: usize| -> Result<Cell> {
+        Ok(button_cell(
+            KeyButton::new_nvim_action_icon(icon, action)?
+                .with_icon_size(34.0)
+                .tint(theme::color::TEXT),
+            weight,
+        ))
+    };
+    // Stepping is what a debugging session mostly is: those keys get the
+    // widest targets; the rest share what's left.
+    let step = |icon: &str, action: &str| nvim_icon_w(icon, action, 7);
+    let nvim_icon = |icon: &str, action: &str| nvim_icon_w(icon, action, 5);
+    let terminal_nvim_debug_layer = FunctionLayer::from_cells(vec![
+        // Narrower than the other rows' well: "Paused app.rs:412" fits, and
+        // every step key gains width (it's the densest row).
+        Cell { stretch: 0, fixed: 266, widget: Widget::Indicator(Box::new(DapStatus)) },
+        button_cell(DapContinuePauseButton::new()?, 7),
+        // Families read as segmented controls: stepping, then frames.
+        step("debug_step_over", "dap.step_over")?,
+        joint(),
+        step("debug_step_into", "dap.step_into")?,
+        joint(),
+        step("debug_step_out", "dap.step_out")?,
+        tight_gap(),
+        nvim_icon("debug_run_cursor", "dap.run_to_cursor")?,
+        nvim_icon_w("debug_frame_up", "dap.up", 6)?,
+        joint(),
+        nvim_icon_w("debug_frame_down", "dap.down", 6)?,
+        nvim_icon("debug_inspect", "dap.hover")?,
+        tight_gap(),
+        // A white ring with a red centre: the editor's breakpoint red, without
+        // the solid red reserved for Stop. (Drawn in its own colours.)
+        button_cell(
+            KeyButton::new_nvim_action_icon("debug_breakpoint", "dap.toggle_breakpoint")?.with_icon_size(34.0),
+            5,
+        ),
+        nvim_icon_w("debug_restart_frame", "dap.restart_frame", 6)?,
+        tight_gap(),
+        // Narrower here than on other rows (its right edge is unchanged):
+        // the room goes to the frame keys.
+        nvim_stop("dap.terminate", 86)?,
+    ])
+    .context("building the terminal-nvim-debug layer")?;
     let terminal_nvim_layer = FunctionLayer::from_cells(vec![
+        nvim_status(Box::new(NvimStatus::new())),
+        button_cell(DiagnosticsButton, 4),
+        nvim_key("nvim_format", "Format", "lsp.format", 3)?,
+        nvim_key("nvim_action", "Actions", "lsp.code_action", 3)?,
+        nvim_key("nvim_rename", "Rename", "lsp.rename", 3)?,
+        gap(),
+        // These swap the whole bar to a mode: "›" says so.
+        nvim_key("test_bug", "Debug ›", "debug.open", 3)?,
+        nvim_key("test_summary", "Tests ›", "neotest.summary_open", 3)?,
+        nvim_key("db_database", "DB ›", "dbui.open", 3)?,
+    ])
+    .context("building the terminal-nvim layer")?;
+    let terminal_nvim_test_layer = FunctionLayer::from_cells(vec![
+        // A touch wider than the other wells: a busy suite's counts need it.
+        Cell { stretch: 0, fixed: NVIM_STATUS_PX + 24, widget: Widget::Indicator(Box::new(TestStatus)) },
+        button_cell(
+            KeyButton::new_nvim_action_icon("test_run", "neotest.run_nearest")?
+                .with_icon_size(30.0)
+                .with_caption("Run nearest")
+                .with_short_caption("Nearest")
+                .tint(theme::color::TEXT),
+            4,
+        ),
+        button_cell(
+            KeyButton::new_nvim_action_icon("test_bug", "neotest.debug_nearest")?
+                .with_icon_size(30.0)
+                .with_caption("Debug test")
+                .with_short_caption("Debug")
+                .tint(theme::color::TEXT),
+            4,
+        ),
+        nvim_key("test_file", "Run file", "neotest.run_file", 4)?,
+        nvim_key("test_run_all", "Run all", "neotest.run_all", 4)?,
+        nvim_key("test_output", "Output", "neotest.output_open", 4)?,
+        group_gap(),
         Cell {
-            stretch: 1,
-            widget: Widget::Button(Button::new(Box::new(KeyButton::new_nvim_action_text(
-                "Debug",
-                "debug.open",
-            )))),
-        },
-        Cell {
-            stretch: 1,
-            widget: Widget::Button(Button::new(Box::new(KeyButton::new_nvim_action_text(
-                "Test",
-                "neotest.summary_open",
-            )))),
-        },
-        Cell {
-            stretch: 1,
-            widget: Widget::Button(Button::new(Box::new(KeyButton::new_nvim_action_text(
-                "DB",
-                "dbui.open",
+            stretch: 0,
+            fixed: NVIM_STOP_PX,
+            widget: Widget::Button(Button::new(Box::new(crate::widgets::status::TestStopButton::new(
+                KeyButton::new_nvim_action_icon("stop_filled", "neotest.stop")?
+                    .commit_on_release()
+                    .with_icon_size(30.0)
+                    .tint(theme::color::RED),
+                KeyButton::new_nvim_action_icon("stop_filled", "neotest.stop")?
+                    .commit_on_release()
+                    .with_icon_size(30.0)
+                    .tint(theme::mix(theme::color::WELL, theme::color::RED, 0.35)),
             )))),
         },
     ])
-    .context("building the terminal-nvim layer")?;
-    let terminal_nvim_test_layer = FunctionLayer::from_cells(
-        [
-            ("test_run", "neotest.run_nearest"),
-            ("test_bug", "neotest.debug_nearest"),
-            ("test_file", "neotest.run_file"),
-            ("test_run_all", "neotest.run_all"),
-            ("test_stop", "neotest.stop"),
-            ("test_output", "neotest.output_open"),
-        ]
-        .into_iter()
-        .map(|(icon, action)| {
-            Ok(Cell {
-                stretch: 1,
-                widget: Widget::Button(Button::new(Box::new(KeyButton::new_nvim_action_icon(
-                    icon, action,
-                )?))),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?,
-    )
     .context("building the terminal-nvim-test layer")?;
-    let mut terminal_nvim_db_cells = vec![Cell {
-        stretch: 1,
-        widget: Widget::Button(Button::new(Box::new(KeyButton::new_text(
-            "Connect To".to_string(),
-            Vec::new(),
-            None,
-            Some("terminal-nvim-db-connections".to_string()),
-            false,
-        )))),
-    }];
-    terminal_nvim_db_cells.extend(
-        [
-            ("db_find_buffer", "dbui.find_buffer"),
-            ("db_info", "dbui.last_query_info"),
-        ]
-        .into_iter()
-        .map(|(icon, action)| {
-            Ok(Cell {
-                stretch: 1,
-                widget: Widget::Button(Button::new(Box::new(KeyButton::new_nvim_action_icon(
-                    icon, action,
-                )?))),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?,
-    );
-    let terminal_nvim_db_layer = FunctionLayer::from_cells(terminal_nvim_db_cells)
-        .context("building the terminal-nvim-db layer")?;
-    let terminal_nvim_db_connections_layer = FunctionLayer::from_cells(vec![Cell {
-        stretch: 1,
-        widget: Widget::DbuiConnections(DbuiConnectionsWidget::new()),
-    }])
+    let terminal_nvim_db_layer = FunctionLayer::from_cells(vec![
+        nvim_status(Box::new(DbStatus)),
+        button_cell(
+            KeyButton::new_icon(
+                "db_database",
+                None::<&str>,
+                Vec::new(),
+                DEFAULT_ICON_SIZE,
+                DEFAULT_ICON_SIZE,
+                None,
+                Some("terminal-nvim-db-connections".to_string()),
+                false,
+            )?
+            .with_icon_size(30.0)
+            .with_caption("Switch DB ›")
+            .tint(theme::color::TEXT),
+            4,
+        ),
+        // Run query only where it has a known destination; unbound, it's a
+        // recessed key that ignores touches (Attach buffer is the way on).
+        button_cell(
+            crate::widgets::status::DbBoundKey::new(
+                KeyButton::new_nvim_action_icon("db_execute", "dbui.execute_query")?
+                    .with_icon_size(30.0)
+                    .with_caption("Run query")
+                    .tint(theme::color::TEXT)
+                    .commit_on_release()
+                    .expect_query_target(),
+                KeyButton::new_nvim_action_icon("db_execute", "dbui.execute_query")?
+                    .with_icon_size(30.0)
+                    .with_caption("Run query")
+                    .tint(theme::color::TEXT_FAINT)
+                    .caption_tint(theme::color::TEXT_FAINT),
+                true,
+            ),
+            4,
+        ),
+        // Bound: the action finds this buffer's place in the drawer.
+        button_cell(
+            crate::widgets::status::DbBoundKey::new(
+                KeyButton::new_nvim_action_icon("db_find_buffer", "dbui.find_buffer")?
+                    .with_icon_size(30.0)
+                    .with_caption("Find buffer")
+                    .tint(theme::color::TEXT),
+                KeyButton::new_nvim_action_icon("db_find_buffer", "dbui.find_buffer")?
+                    .with_icon_size(30.0)
+                    .with_caption("Attach buffer")
+                    .tint(theme::color::TEXT),
+                false,
+            ),
+            4,
+        ),
+        nvim_key("db_info", "Query info", "dbui.last_query_info", 4)?,
+    ])
+    .context("building the terminal-nvim-db layer")?;
+    let terminal_nvim_db_connections_layer = FunctionLayer::from_cells(vec![
+        close_cell()?,
+        Cell {
+            stretch: 12,
+            fixed: 0,
+            widget: Widget::DbuiConnections(DbuiConnectionsWidget::new()),
+        },
+    ])
     .context("building the terminal-nvim-db-connections layer")?;
+    let pi_button = |backend: Box<dyn crate::widgets::ButtonBackend>, stretch: usize| Cell {
+        stretch,
+        fixed: 0,
+        widget: Widget::Button(Button::new(backend)),
+    };
+    // Mirrors the T3 Code layer: run state / Stop first, then the model and
+    // its settings, then context use.
     let terminal_pi_layer = FunctionLayer::from_cells(vec![
+        pi_button(Box::new(crate::widgets::button::PiStopButton::default()), 3),
+        pi_button(Box::new(PiModelButton), 5),
+        pi_button(Box::new(PiThinkingButton), 5),
+        pi_button(Box::new(PiWorkflowModeButton::new()?), 5),
+        group_gap(),
+        // A passive readout: no wider than it needs to be.
         Cell {
-            stretch: 2,
-            widget: Widget::Button(Button::new(Box::new(PiModelButton))),
-        },
-        Cell {
-            stretch: 2,
-            widget: Widget::Button(Button::new(Box::new(PiThinkingButton))),
-        },
-        Cell {
-            stretch: 2,
-            widget: Widget::Button(Button::new(Box::new(PiWorkflowModeButton::new()?))),
+            fixed: 310,
+            ..status(Box::new(crate::widgets::button::PiContextGauge), 0)
         },
     ])
     .context("building the terminal-pi layer")?;
     // Shown while VLC is focused. Transport goes over MPRIS; track/fullscreen
     // toggles send VLC's default hotkeys to the focused window. The compact
     // scrubber opens the full-width media overlay to scrub.
-    let vlc_layer = FunctionLayer::from_cells(vec![
-        Cell {
-            stretch: 6,
-            widget: Widget::Media(MediaWidget::expanding_to("media-overlay")),
-        },
-        Cell {
-            stretch: 1,
-            widget: Widget::Button(Button::new(Box::new(MediaSeekButton::new(
-                "replay_10",
-                -VLC_SKIP_US,
-            )?))),
-        },
-        Cell {
-            stretch: 1,
-            widget: Widget::Button(Button::new(Box::new(MediaSeekButton::new(
-                "forward_10",
-                VLC_SKIP_US,
-            )?))),
-        },
-        Cell {
-            stretch: 1,
-            widget: Widget::Button(Button::new(Box::new(MediaRateButton::new()?))),
-        },
-        icon_key_cell("subtitles", vec![Key::V])?,
-        icon_key_cell("audiotrack", vec![Key::B])?,
-        icon_key_cell("fullscreen", vec![Key::F])?,
-    ])
-    .context("building the vlc layer")?;
-    let launcher_icon_size = 44;
+    // The rate and track keys, shared by the VLC row and its scrub overlay so
+    // nothing moves when the scrubber opens.
+    let vlc_secondary = || -> Result<Vec<Cell>> {
+        Ok(vec![
+            // Secondary controls are bare glyphs, so the title and scrubber
+            // get the room.
+            fixed_cell(MediaRateButton::new()?, 144),
+            Cell { fixed: 100, stretch: 0, ..icon_key_cell("subtitles", vec![Key::V], 0)? },
+            Cell { fixed: 100, stretch: 0, ..icon_key_cell("audio_tracks", vec![Key::B], 0)? },
+            Cell { fixed: 100, stretch: 0, ..icon_key_cell("fullscreen", vec![Key::F], 0)? },
+        ])
+    };
+    let mut vlc_cells = vec![Cell {
+        stretch: 9,
+        fixed: 0,
+        widget: Widget::Media(MediaWidget::expanding_to("vlc-media-overlay")),
+    }];
+    vlc_cells.extend(vlc_secondary()?);
+    let vlc_layer = FunctionLayer::from_cells(vlc_cells).context("building the vlc layer")?;
+    // The scrubber in place of the compact well; × where the art was.
+    let mut vlc_overlay_cells = vec![
+        close_cell()?,
+        Cell { stretch: 9, fixed: 0, widget: Widget::Media(MediaWidget::scrubber_without_art()) },
+    ];
+    vlc_overlay_cells.extend(vlc_secondary()?);
+    let vlc_media_overlay_layer =
+        FunctionLayer::from_cells(vlc_overlay_cells).context("building the vlc-media-overlay layer")?;
+    // Widths follow each name (icon + caption + an even inset), summing to
+    // six LAUNCHER_KEY_PX keys, so the row's overall footprint is unchanged.
+    let launch = |icon: &str, name: &str, cmd: &str| -> Result<Cell> {
+        let width = match name {
+            "Ghostty" | "T3 Code" => 160,
+            "Chromium" => 178,
+            "Telegram" => 176,
+            "Zen" => 130,
+            "Cider" => 136,
+            _ => LAUNCHER_KEY_PX,
+        };
+        // Optical size: glyphs with lots of air inside their bitmap read
+        // smaller than the rest at the same box.
+        let icon_size = match name {
+            "Ghostty" | "Zen" => 28.5,
+            _ => 27.0,
+        };
+        // Fixed width so every launcher keeps its exact position (and its
+        // title) whether or not the now-playing key takes room on the right.
+        Ok(Cell {
+            stretch: 0,
+            fixed: width,
+            widget: Widget::Button(Button::new(Box::new(
+                KeyButton::new_launch_icon(icon, None::<&str>, cmd, 64, 64)?
+                    .with_icon_size(icon_size)
+                    .with_caption(name)
+                    .with_caption_font(theme::size::SMALL - 1.0),
+            ))),
+        })
+    };
     let app_launcher_layer = FunctionLayer::from_cells(vec![
         Cell {
-            stretch: 4,
-            widget: Widget::Spacer,
+            stretch: 0,
+            fixed: 96,
+            widget: Widget::Indicator(Box::new(HomeClock)),
+        },
+        // Passive readouts stand apart from the launch keys.
+        group_gap(),
+        launch(
+            "/usr/share/icons/hicolor/128x128/apps/com.mitchellh.ghostty.png",
+            "Ghostty",
+            "ghostty",
+        )?,
+        launch(
+            "/usr/share/icons/hicolor/128x128/apps/t3code.png",
+            "T3 Code",
+            "t3code",
+        )?,
+        launch(
+            "/usr/share/icons/hicolor/64x64/apps/chromium.png",
+            "Chromium",
+            "chromium --remote-debugging-port=9223",
+        )?,
+        launch(
+            "/usr/share/icons/hicolor/64x64/apps/zen-browser.png",
+            "Zen",
+            "zen-browser --remote-debugging-port=9222",
+        )?,
+        launch("/usr/share/pixmaps/cider.png", "Cider", "cider")?,
+        launch(
+            "/usr/share/icons/hicolor/128x128/apps/org.telegram.desktop.png",
+            "Telegram",
+            "Telegram",
+        )?,
+        // Right after the launchers, in every state.
+        group_gap(),
+        Cell {
+            stretch: 0,
+            fixed: 110,
+            widget: Widget::Indicator(Box::new(HomeBattery::new())),
         },
         Cell {
             stretch: 1,
-            widget: Widget::Button(Button::new(Box::new(KeyButton::new_launch_icon(
-                "/usr/share/icons/hicolor/128x128/apps/com.mitchellh.ghostty.png",
-                None::<&str>,
-                "ghostty",
-                launcher_icon_size,
-                launcher_icon_size,
-            )?))),
-        },
-        Cell {
-            stretch: 1,
-            widget: Widget::Button(Button::new(Box::new(KeyButton::new_launch_icon(
-                "/usr/share/icons/hicolor/64x64/apps/chromium.png",
-                None::<&str>,
-                "chromium --remote-debugging-port=9223",
-                launcher_icon_size,
-                launcher_icon_size,
-            )?))),
-        },
-        Cell {
-            stretch: 1,
-            widget: Widget::Button(Button::new(Box::new(KeyButton::new_launch_icon(
-                "/usr/share/icons/hicolor/64x64/apps/zen-browser.png",
-                None::<&str>,
-                "zen-browser --remote-debugging-port=9222",
-                launcher_icon_size,
-                launcher_icon_size,
-            )?))),
-        },
-        Cell {
-            stretch: 1,
-            widget: Widget::Button(Button::new(Box::new(KeyButton::new_launch_icon(
-                "/usr/share/pixmaps/cider.png",
-                None::<&str>,
-                "cider",
-                launcher_icon_size,
-                launcher_icon_size,
-            )?))),
-        },
-        Cell {
-            stretch: 1,
-            widget: Widget::Button(Button::new(Box::new(KeyButton::new_launch_icon(
-                "/usr/share/icons/hicolor/128x128/apps/org.telegram.desktop.png",
-                None::<&str>,
-                "Telegram",
-                launcher_icon_size,
-                launcher_icon_size,
-            )?))),
-        },
-        Cell {
-            stretch: 4,
+            fixed: 0,
             widget: Widget::Spacer,
         },
     ])
     .context("building the app-launcher layer")?;
-    let global_right_tabs_layer = FunctionLayer::with_config(vec![
-        ButtonConfig {
-            icon: None,
-            text: Some("Tabs".into()),
-            theme: None,
-            action: Vec::new(),
-            stretch: None,
-            time: None,
-            locale: None,
-            launch: None,
-            battery: None,
-            media: None,
-            browser_tabs: None,
-            icon_width: None,
-            icon_height: None,
-            open_layer: None,
-            push_layer: Some("browser-tabs-overlay".into()),
-            pop_layer: None,
-        },
-        ButtonConfig {
-            icon: Some("volume_up".into()),
-            text: None,
-            theme: None,
-            action: Vec::new(),
-            stretch: None,
-            time: None,
-            locale: None,
-            launch: None,
-            battery: None,
-            media: None,
-            browser_tabs: None,
-            icon_width: None,
-            icon_height: None,
-            open_layer: Some("volume".into()),
-            push_layer: None,
-            pop_layer: None,
-        },
-        ButtonConfig {
-            icon: Some("brightness_high".into()),
-            text: None,
-            theme: None,
-            action: Vec::new(),
-            stretch: None,
-            time: None,
-            locale: None,
-            launch: None,
-            battery: None,
-            media: None,
-            browser_tabs: None,
-            icon_width: None,
-            icon_height: None,
-            open_layer: Some("brightness".into()),
-            push_layer: None,
-            pop_layer: None,
-        },
-    ])
-    .context("building the global-right-tabs layer")?;
+    let global_right_tabs_layer =
+        FunctionLayer::from_cells(vec![
+            button_cell(TabsButton, 1),
+            // Zero-width: a region-sized gap before volume, so Tabs sits
+            // exactly where the browser row's all-tabs key does.
+            Cell { stretch: 0, fixed: 0, widget: Widget::Spacer },
+            volume(),
+            brightness(),
+        ])
+            .context("building the global-right-tabs layer")?;
     let mut registry = HashMap::new();
     registry.insert("media".to_string(), media_layer);
     registry.insert("fkeys".to_string(), fkey_layer);
@@ -735,7 +895,9 @@ fn load_config() -> Result<(Config, LayerStore)> {
     registry.insert("global-right-media".to_string(), global_right_media_layer);
     registry.insert("global-right-tabs".to_string(), global_right_tabs_layer);
     registry.insert("media-active".to_string(), media_active_layer);
+    registry.insert("browser-video".to_string(), browser_video_layer);
     registry.insert("media-overlay".to_string(), media_overlay_layer);
+    registry.insert("vlc-media-overlay".to_string(), vlc_media_overlay_layer);
     registry.insert("browser-tabs".to_string(), browser_tabs_layer);
     registry.insert("terminal-nvim".to_string(), terminal_nvim_layer);
     registry.insert("terminal-nvim-debug".to_string(), terminal_nvim_debug_layer);
@@ -748,6 +910,34 @@ fn load_config() -> Result<(Config, LayerStore)> {
     registry.insert("terminal-pi".to_string(), terminal_pi_layer);
     registry.insert("app-launcher".to_string(), app_launcher_layer);
     registry.insert("vlc".to_string(), vlc_layer);
+    registry.insert("t3code".to_string(), t3code_layer()?);
+    registry.insert("t3code-keys".to_string(), t3code_keys_layer()?);
+    // Permission chooser, least to most permissive.
+    registry.insert(
+        "t3code-runtime".to_string(),
+        FunctionLayer::from_cells(vec![
+            close_cell()?,
+            button_cell(crate::widgets::t3code::T3RuntimeChoice::new("approval-required"), 1),
+            button_cell(crate::widgets::t3code::T3RuntimeChoice::new("auto-accept-edits"), 1),
+            button_cell(crate::widgets::t3code::T3RuntimeChoice::new("auto"), 1),
+            button_cell(crate::widgets::t3code::T3RuntimeChoice::new("full-access"), 1),
+        ])
+        .context("building the t3code-runtime layer")?,
+    );
+    registry.insert(
+        "t3code-usage".to_string(),
+        FunctionLayer::from_cells(vec![
+            close_cell()?,
+            gauge_cell(T3GaugeSource::Context, 1),
+            group_gap(),
+            gauge_cell(T3GaugeSource::Limit(0), 1),
+            group_gap(),
+            gauge_cell(T3GaugeSource::Limit(1), 1),
+        ])
+        .context("building the t3code-usage layer")?,
+    );
+    registry.insert("t3code-approval".to_string(), t3code_approval_layer()?);
+    registry.insert("t3code-question".to_string(), t3code_question_layer()?);
     registry.insert(
         "browser-tabs-overlay".to_string(),
         browser_tabs_overlay_layer,
@@ -926,5 +1116,123 @@ mod tests {
         let legacy: ButtonConfig = toml::from_str("ChromiumTabs = \"active\"").unwrap();
         assert_eq!(generic.browser_tabs.as_deref(), Some("active"));
         assert_eq!(legacy.browser_tabs.as_deref(), Some("active"));
+    }
+}
+
+/// Renders the T3 Code layers to PNGs for a visual check:
+/// `TINY_DFR_PREVIEW_DIR=/some/dir cargo test t3code_layer_preview -- --ignored`.
+/// Output is the raw (rotated) framebuffer orientation, 60 px wide.
+#[cfg(test)]
+mod t3code_preview {
+    use super::*;
+    use crate::function_layer::LayerArea;
+    use crate::store::{key, Store, Value};
+    use cairo::{Format, ImageSurface};
+
+    const BAR_LENGTH: i32 = 2170;
+    const BAR_HEIGHT: i32 = 60;
+    // Center width with 2 / 3 global-right buttons (the 3rd appears while media plays).
+    const CENTER_WIDTHS: [i32; 2] = [1672, 1506];
+
+    fn store(approval_kind: &str, running: bool) -> Store {
+        let mut s = Store::new();
+        let now = chrono::Utc::now().timestamp_millis() as f64;
+        let text = |s: &mut Store, k: &str, v: &str| s.set(k, Value::Text(v.into())).unwrap();
+        s.set(key::T3_CONNECTED, Value::Bool(true)).unwrap();
+        text(&mut s, key::T3_THREAD_ID, "t");
+        text(
+            &mut s,
+            key::T3_THREAD_STATUS,
+            if running { "running" } else { "completed" },
+        );
+        s.set(key::T3_THREAD_RUNNING, Value::Bool(running)).unwrap();
+        text(&mut s, key::T3_RUNTIME_MODE, "auto-accept-edits");
+        text(&mut s, key::T3_INTERACTION_MODE, "plan");
+        text(&mut s, key::T3_MODEL, "Claude Opus 5.5");
+        s.set(key::T3_CONTEXT_USED, Value::Number(744_674.0))
+            .unwrap();
+        s.set(key::T3_CONTEXT_MAX, Value::Number(1_000_000.0))
+            .unwrap();
+        for (slot, (label, pct)) in [("Weekly", 8.0), ("Weekly · Fable", 91.0)]
+            .iter()
+            .enumerate()
+        {
+            text(&mut s, &key::t3_limit(slot, "label"), label);
+            s.set(key::t3_limit(slot, "percent"), Value::Number(*pct))
+                .unwrap();
+            s.set(
+                key::t3_limit(slot, "resets_at_ms"),
+                Value::Number(now + 3.6e8),
+            )
+            .unwrap();
+        }
+        text(&mut s, key::T3_APPROVAL_REQUEST_ID, "r");
+        text(&mut s, key::T3_APPROVAL_THREAD_ID, "t");
+        text(
+            &mut s,
+            key::T3_APPROVAL_THREAD_TITLE,
+            "Add T3 Code to Homebar",
+        );
+        text(&mut s, key::T3_APPROVAL_KIND, approval_kind);
+        s.set(key::T3_APPROVAL_COUNT, Value::Number(2.0)).unwrap();
+        s
+    }
+
+    fn render(layer: &mut FunctionLayer, store: &Store, width: i32, path: &std::path::Path) {
+        let cfg = Config {
+            show_button_outlines: true,
+            enable_pixel_shift: false,
+            font_face: load_font(":bold").unwrap(),
+            adaptive_brightness: false,
+            active_brightness: 128,
+            double_press_switch_layers: 0,
+            app_layers: HashMap::new(),
+        };
+        let surface = ImageSurface::create(Format::ARgb32, BAR_HEIGHT, BAR_LENGTH).unwrap();
+        let area = LayerArea {
+            left: 0.0,
+            width,
+            height: BAR_HEIGHT,
+        };
+        layer
+            .draw_in(&cfg, area, &surface, (0.0, 0.0), store, true)
+            .unwrap();
+        let mut file = std::fs::File::create(path).unwrap();
+        surface.write_to_png(&mut file).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn t3code_layer_preview() {
+        let dir = std::path::PathBuf::from(
+            std::env::var("TINY_DFR_PREVIEW_DIR").expect("set TINY_DFR_PREVIEW_DIR"),
+        );
+        for width in CENTER_WIDTHS {
+            let out = |name: &str| dir.join(format!("{name}-{width}.png"));
+            render(&mut t3code_layer().unwrap(), &store("command", true), width, &out("t3code-running"));
+            render(&mut t3code_layer().unwrap(), &store("command", false), width, &out("t3code-idle"));
+            render(&mut t3code_approval_layer().unwrap(), &store("command", true), width, &out("t3code-approval"));
+            render(&mut t3code_approval_layer().unwrap(), &store("user_input", true), width, &out("t3code-question"));
+            render(&mut t3code_keys_layer().unwrap(), &store("command", true), width, &out("t3code-keys"));
+        }
+    }
+
+    /// Every registered layer, drawn with the user's real config and font.
+    #[test]
+    #[ignore]
+    fn all_layers_preview() {
+        let dir = std::path::PathBuf::from(
+            std::env::var("TINY_DFR_PREVIEW_DIR").expect("set TINY_DFR_PREVIEW_DIR"),
+        );
+        let (cfg, mut layers) = load_config().unwrap();
+        let store = store("command", true);
+        for (name, layer) in layers.registry.iter_mut() {
+            let surface = ImageSurface::create(Format::ARgb32, BAR_HEIGHT, BAR_LENGTH).unwrap();
+            let area = LayerArea { left: 0.0, width: 1672, height: BAR_HEIGHT };
+            if layer.draw_in(&cfg, area, &surface, (0.0, 0.0), &store, true).is_ok() {
+                let mut file = std::fs::File::create(dir.join(format!("{name}.png"))).unwrap();
+                surface.write_to_png(&mut file).unwrap();
+            }
+        }
     }
 }

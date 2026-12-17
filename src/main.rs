@@ -6,6 +6,7 @@ use nix::{
     sys::{
         epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags},
         signal::{SigSet, Signal},
+        signalfd::{SfdFlags, SignalFd},
     },
 };
 use std::{
@@ -35,9 +36,12 @@ mod mpris;
 mod nvim_bridge;
 mod pi_state;
 mod pixel_shift;
-mod remote;
+#[cfg(test)]
+mod preview;
 mod store;
+mod t3code;
 mod terminal;
+mod theme;
 mod touch;
 mod volume;
 mod widgets;
@@ -53,9 +57,7 @@ use display::DrmBackend;
 use touch::TouchReader;
 
 const BUTTON_SPACING_PX: i32 = 16;
-const BUTTON_COLOR_INACTIVE: f64 = 0.200;
-const BUTTON_COLOR_ACTIVE: f64 = 0.400;
-const DEFAULT_ICON_SIZE: i32 = 48;
+const DEFAULT_ICON_SIZE: i32 = 36;
 const TIMEOUT_MS: i32 = 10 * 1000;
 /// While a touch is in flight, cap the epoll wait this low so the time-based touch
 /// release (TouchReader::check_release) fires promptly instead of sleeping out
@@ -72,6 +74,12 @@ pub(crate) fn dbg_ts() -> f64 {
 }
 
 fn main() {
+    // SIGUSR1 asks for a screenshot (see AppEvent::Screenshot). Block it before
+    // any thread starts so every thread inherits the mask and it reaches the
+    // signalfd instead of killing the process.
+    let mut usr1 = SigSet::empty();
+    usr1.add(Signal::SIGUSR1);
+    usr1.thread_block().expect("failed to block SIGUSR1");
     let mut drm = DrmBackend::open_card().expect("failed to open the Touch Bar DRM device");
     let (height, width) = drm.mode().size();
     let _ = panic::catch_unwind(AssertUnwindSafe(|| real_main(&mut drm)));
@@ -167,10 +175,17 @@ fn real_main(drm: &mut DrmBackend) {
             .add(fd, EpollEvent::new(EpollFlags::EPOLLIN, 5))
             .expect("failed to register the Hyprland context fd with epoll");
     }
-    if let Some(fd) = app.remote_wake_fd() {
+    let mut usr1 = SigSet::empty();
+    usr1.add(Signal::SIGUSR1);
+    let screenshot_signal = SignalFd::with_flags(&usr1, SfdFlags::SFD_NONBLOCK)
+        .expect("failed to create the SIGUSR1 signalfd");
+    epoll
+        .add(screenshot_signal.as_fd(), EpollEvent::new(EpollFlags::EPOLLIN, 6))
+        .expect("failed to register the SIGUSR1 signalfd with epoll");
+    if let Some(fd) = app.t3_wake_fd() {
         epoll
-            .add(fd, EpollEvent::new(EpollFlags::EPOLLIN, 6))
-            .expect("failed to register the remote bridge wake fd with epoll");
+            .add(fd, EpollEvent::new(EpollFlags::EPOLLIN, 7))
+            .expect("failed to register the T3 Code wake fd with epoll");
     }
 
     loop {
@@ -198,8 +213,12 @@ fn real_main(drm: &mut DrmBackend) {
             e => e.expect("epoll wait failed"),
         };
 
-        if app.drain_remote_wake() {
-            handle_app_event(&mut app, AppEvent::RemoteChanged, &mut cfg_mgr, drm);
+        if let Ok(Some(_)) = screenshot_signal.read_signal() {
+            while let Ok(Some(_)) = screenshot_signal.read_signal() {}
+            handle_app_event(&mut app, AppEvent::Screenshot, &mut cfg_mgr, drm);
+        }
+        if app.drain_t3_wake() {
+            handle_app_event(&mut app, AppEvent::T3Changed, &mut cfg_mgr, drm);
         }
 
         _ = udev_monitor.iter().last();
@@ -238,10 +257,10 @@ fn real_main(drm: &mut DrmBackend) {
         }
 
         // ----- Hyprland focused-window context -> app-aware layer (context.rs).
-        if let Some((class, title)) = context.poll() {
+        if let Some((class, title, window)) = context.poll() {
             handle_app_event(
                 &mut app,
-                AppEvent::FocusChanged { class, title },
+                AppEvent::FocusChanged { class, title, window },
                 &mut cfg_mgr,
                 drm,
             );
@@ -252,6 +271,7 @@ fn real_main(drm: &mut DrmBackend) {
                 let _ = epoll.add(fd, EpollEvent::new(EpollFlags::EPOLLIN, 5));
             }
         }
+        app.drop_hidden_touches();
         app.update_backlight();
     }
 }

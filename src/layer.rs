@@ -53,11 +53,15 @@ pub struct ResolverState {
     pub substates: Vec<String>,
     /// Transient modal layer, e.g. a touch-held slider (later phase).
     pub modal: Option<String>,
+    /// The app overlay a slider gesture covered, restored when it ends.
+    pub under_modal: Option<String>,
 }
 
 /// What an in-flight touch (keyed by libinput seat slot) is currently driving.
 pub enum TouchTarget {
-    Button { layer: String, btn: usize },
+    /// A key under the finger. `inside` turns false once the finger slides
+    /// off it: the press is cancelled and never fires again in this touch.
+    Button { layer: String, btn: usize, inside: bool },
     Media { layer: String, btn: usize },
     Slider { layer: String },
 }

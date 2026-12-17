@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Capture what the running tiny-dfr daemon actually has on the Touch Bar.
+#
+#   scripts/bar-shot [name]        one capture of the current bar
+#   scripts/bar-shot --tour        focus each open supported app in turn,
+#                                  capture its bar, then restore focus
+#
+# Captures go to target/screenshots/<time>-<name>.png. The daemon writes its
+# last frame to $XDG_RUNTIME_DIR/tiny-dfr/bar.png on SIGUSR1 (2170x64: the
+# real framebuffer, including the rows the previews leave out).
+set -euo pipefail
+
+out_dir="$(cd "$(dirname "$0")/.." && pwd)/target/screenshots"
+frame="${XDG_RUNTIME_DIR:-/tmp}/tiny-dfr/bar.png"
+mkdir -p "$out_dir"
+
+pid="$(pgrep -u "$(id -u)" -x tiny-dfr | head -n1 || true)"
+if [[ -z "$pid" ]]; then
+    echo "bar-shot: no tiny-dfr running as $(id -un)" >&2
+    exit 1
+fi
+
+# Ask for a frame and wait for a fresh one (up to 3 s).
+capture() {
+    local name="$1" before after
+    before="$(stat -c %Y.%N "$frame" 2>/dev/null || echo none)"
+    kill -USR1 "$pid"
+    for _ in $(seq 1 60); do
+        after="$(stat -c %Y.%N "$frame" 2>/dev/null || echo none)"
+        [[ "$after" != "$before" ]] && break
+        sleep 0.05
+    done
+    if [[ "$after" == "$before" ]]; then
+        echo "bar-shot: no new frame from tiny-dfr (pid $pid)" >&2
+        return 1
+    fi
+    sleep 0.05 # let the PNG finish writing
+    local dest="$out_dir/$(date +%Y%m%d-%H%M%S)-${name}.png"
+    cp "$frame" "$dest"
+    echo "$dest"
+}
+
+if [[ "${1:-}" != "--tour" ]]; then
+    capture "${1:-bar}"
+    exit
+fi
+
+command -v hyprctl >/dev/null || { echo "bar-shot: --tour needs Hyprland (hyprctl)" >&2; exit 1; }
+command -v jq >/dev/null || { echo "bar-shot: --tour needs jq" >&2; exit 1; }
+original="$(hyprctl activewindow -j | jq -r '.address // empty')"
+restore() { [[ -n "$original" ]] && hyprctl dispatch focuswindow "address:$original" >/dev/null; }
+trap restore EXIT
+# One window per class, in the order the compositor lists them.
+hyprctl clients -j | jq -r '[.[] | select(.mapped)] | unique_by(.class) | .[] | "\(.address) \(.class)"' |
+while read -r address class; do
+    hyprctl dispatch focuswindow "address:$address" >/dev/null
+    sleep 0.8 # the bar follows focus, then any app bridge state
+    capture "$(echo "$class" | tr -c 'A-Za-z0-9._-\n' '_')" || true
+done

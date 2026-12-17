@@ -13,6 +13,9 @@ pub struct ContextListener {
     buf: Vec<u8>,
     class: String,
     title: String,
+    /// The focused window's address (`activewindowv2`): tells apart two
+    /// windows of the same class.
+    window: String,
 }
 
 fn socket_path() -> Option<PathBuf> {
@@ -32,6 +35,7 @@ impl ContextListener {
             buf: Vec::new(),
             class: String::new(),
             title: String::new(),
+            window: String::new(),
         }
     }
 
@@ -75,7 +79,7 @@ impl ContextListener {
 
     /// Drain pending events. Returns `Some((class, title))` when the focused window
     /// changed (class may be empty when focus moves to an empty workspace).
-    pub fn poll(&mut self) -> Option<(String, String)> {
+    pub fn poll(&mut self) -> Option<(String, String, String)> {
         self.stream.as_ref()?;
         let mut tmp = [0u8; 4096];
         let mut disconnected = false;
@@ -102,7 +106,7 @@ impl ContextListener {
             self.stream = None;
         }
         self.parse_lines()
-            .then(|| (self.class.clone(), self.title.clone()))
+            .then(|| (self.class.clone(), self.title.clone(), self.window.clone()))
     }
 
     /// Parse complete lines out of `buf`; update class/title on `activewindow`.
@@ -112,7 +116,12 @@ impl ContextListener {
             let line: Vec<u8> = self.buf.drain(..=nl).collect();
             let line = String::from_utf8_lossy(&line[..line.len() - 1]);
             // `activewindow>>CLASS,TITLE` — class has no comma; title may.
-            if let Some(rest) = line.strip_prefix("activewindow>>") {
+            if let Some(address) = line.strip_prefix("activewindowv2>>") {
+                if address != self.window {
+                    self.window = address.to_string();
+                    changed = true;
+                }
+            } else if let Some(rest) = line.strip_prefix("activewindow>>") {
                 let (class, title) = match rest.split_once(',') {
                     Some((c, t)) => (c.to_string(), t.to_string()),
                     None => (rest.to_string(), String::new()),
