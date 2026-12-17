@@ -9,6 +9,7 @@ pub(crate) mod dbui_connections;
 pub(crate) mod global;
 pub(crate) mod indicator;
 pub(crate) mod media;
+pub(crate) mod slack;
 pub(crate) mod slider;
 pub(crate) mod status;
 pub(crate) mod t3code;
@@ -60,9 +61,6 @@ pub(crate) trait ButtonBackend {
     fn on_cancel(&mut self, store: &Store) -> Option<Action> {
         self.on_release(store)
     }
-    fn needs_redraw(&self, _store: &Store) -> bool {
-        false
-    }
     /// Called with the key's region before anything is painted, so state
     /// that depends on where the key is can settle first.
     fn prepare(&self, _r: &Region, _store: &Store) {}
@@ -75,19 +73,16 @@ pub(crate) trait ButtonBackend {
     fn chrome(&self, _store: &Store) -> crate::theme::Chrome {
         crate::theme::Chrome::Key
     }
+    /// Nothing to offer right now: the key leaves the row and its
+    /// neighbours share its width, rather than leaving a blank key.
+    fn hidden(&self, _store: &Store) -> bool {
+        false
+    }
 }
 
-/// A passive widget: renders content as a function of `&Store` and owns its own
-/// redraw cadence (clock-by-tick, battery-by-poll). No interaction UI.
+/// A passive widget observes Store values and may request a timed frame.
 pub(crate) trait IndicatorBackend {
     fn draw_content(&self, c: &Context, r: &Region, store: &Store);
-    fn needs_redraw(&self, store: &Store) -> bool;
-    fn is_clock(&self) -> bool {
-        false
-    }
-    fn needs_faster_refresh(&self) -> bool {
-        false
-    }
     /// Render the passive indicator into its slot: no chrome box, no active
     /// highlight. On a partial redraw it clears the same cell extent a `Button`
     /// would (so damage lines up) before painting content, then returns the
@@ -201,9 +196,8 @@ impl Widget {
                 BrowserTabsWidget::new()
             }))
         } else if let Some(battery_mode) = cfg.battery {
-            if let Some(battery) = find_battery_device() {
+            if find_battery_device().is_some() {
                 Ok(Widget::Indicator(Box::new(BatteryIndicator::new(
-                    battery,
                     battery_mode,
                     cfg.theme,
                 )?)))
@@ -222,17 +216,11 @@ impl Widget {
         }
     }
 
-    /// Whether this widget changed since the last draw (always false for a
-    /// passive `Spacer`). Indicators own their cadence via `needs_redraw`.
-    pub(crate) fn changed(&self, store: &Store) -> bool {
+    /// Whether the widget is out of the row for now (see `ButtonBackend::hidden`).
+    pub(crate) fn hidden(&self, store: &Store) -> bool {
         match self {
-            Widget::Button(b) => b.changed(store),
-            Widget::Slider(sl) => sl.needs_paint(),
-            Widget::Media(media) => media.needs_redraw(store),
-            Widget::BrowserTabs(tabs) => tabs.needs_redraw(store),
-            Widget::DbuiConnections(dbs) => dbs.needs_redraw(store),
-            Widget::Indicator(i) => i.needs_redraw(store),
-            Widget::Spacer | Widget::Joint => false,
+            Widget::Button(b) => b.hidden(store),
+            _ => false,
         }
     }
 
@@ -261,8 +249,10 @@ impl Widget {
         match self {
             Widget::Button(b) => b.draw(c, cfg, region, store, complete_redraw),
             Widget::Slider(s) => {
-                if let Ok(level) = store.number(s.backend.key().as_str()) {
-                    s.sync_level(level);
+                if !s.dragging() {
+                    if let Ok(level) = store.number(s.backend.key().as_str()) {
+                        s.sync_level(level);
+                    }
                 }
                 Ok(s.draw(c, width, region.height, complete_redraw))
             }
@@ -279,17 +269,5 @@ impl Widget {
             Widget::Slider(sl) => Some(sl.backend.key()),
             _ => None,
         }
-    }
-
-    pub(crate) fn needs_faster_refresh(&self) -> bool {
-        match self {
-            Widget::Media(_) => true,
-            Widget::Indicator(i) => i.needs_faster_refresh(),
-            _ => false,
-        }
-    }
-
-    pub(crate) fn is_clock(&self) -> bool {
-        matches!(self, Widget::Indicator(i) if i.is_clock())
     }
 }

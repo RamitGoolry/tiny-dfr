@@ -121,16 +121,9 @@ pub(crate) struct Slider {
     level: f64,
     /// (grab_x in device coords, grab_level) recorded on entry; None when idle.
     grab: Option<(f64, f64)>,
-    pub(crate) changed: bool,
-    /// Level at the last draw, so a partial redraw only damages the strip the
-    /// fill edge moved across (full-panel damage is ~1s on appletbdrm; small ~1ms).
-    drawn_level: f64,
     /// Time of the last repaint, to throttle the fill to ~30fps — the device can't
     /// take a push per drag sample.
     last_draw: Instant,
-    /// A level change the throttle held back; drawn at the next frame
-    /// deadline even if the finger stops moving.
-    pending: bool,
 }
 
 impl Slider {
@@ -146,10 +139,7 @@ impl Slider {
             ends,
             level: 0.0,
             grab: None,
-            changed: true,
-            drawn_level: 0.0,
             last_draw: Instant::now(),
-            pending: false,
         }
     }
     /// Begin a drag: anchor at the current touch x and the current level so the
@@ -157,7 +147,6 @@ impl Slider {
     pub(crate) fn grab(&mut self, x: f64, level: f64) {
         self.grab = Some((x, level));
         self.level = level;
-        self.changed = true;
     }
     /// Update from the current touch x; returns the new level so the caller can
     /// push it to the backend. `width` is the bar's long-axis length.
@@ -165,24 +154,17 @@ impl Slider {
         if let Some((gx, gl)) = self.grab {
             // Divide the finger offset by the band width (not the full bar) so a
             // full-band swipe spans the whole range — the sensitivity win.
-            let new = drag_level(gx, gl, x, width);
-            if (new - self.level).abs() > f64::EPSILON {
-                self.level = new;
-                // Throttle repaints to ~30fps; brightness still updates every frame
-                // (the caller applies `level` directly), only the fill is limited.
-                if self.last_draw.elapsed() >= Duration::from_millis(33) {
-                    self.changed = true;
-                } else {
-                    self.pending = true;
-                }
-            }
+            self.level = drag_level(gx, gl, x, width);
         }
         self.level
     }
-    /// Whether a repaint is due: a change, or a held-back one whose frame
-    /// deadline has passed.
-    pub(crate) fn needs_paint(&self) -> bool {
-        self.changed || (self.pending && self.last_draw.elapsed() >= Duration::from_millis(33))
+    /// Hardware follows every sample. Limit the displayed fill to 30 fps.
+    pub(crate) fn next_paint(&self) -> Instant {
+        self.last_draw + Duration::from_millis(33)
+    }
+
+    pub(crate) fn dragging(&self) -> bool {
+        self.grab.is_some()
     }
 
     pub(crate) fn release(&mut self) {
@@ -192,7 +174,6 @@ impl Slider {
     pub(crate) fn sync_level(&mut self, level: f64) {
         if self.grab.is_none() && (level - self.level).abs() > f64::EPSILON {
             self.level = level.clamp(0.0, 1.0);
-            self.changed = true;
         }
     }
 
@@ -291,10 +272,7 @@ impl Slider {
             let lo = value_x(tx, knob_r).max(0.0);
             vec![ClipRect::new(0, lo as u16, height as u16, width as u16)]
         };
-        self.drawn_level = self.level;
-        self.changed = false;
         self.last_draw = Instant::now();
-        self.pending = false;
         clips
     }
 }

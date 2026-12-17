@@ -39,12 +39,12 @@ enum Chip {
 }
 
 pub(crate) struct BrowserTabsWidget {
-    changed: bool,
     favicons: HashMap<String, Option<ImageSurface>>,
     /// The all-tabs overlay: narrower chips, and paging instead of "+N".
     overlay: bool,
     /// The overlay's first shown tab, once paged (else centred on active).
     page_start: Option<usize>,
+    drawn_active: Option<f64>,
     /// The strip's first shown tab: kept while the active tab stays in view,
     /// so switching between neighbours doesn't move the keys.
     strip_start: std::cell::Cell<Option<usize>>,
@@ -59,15 +59,14 @@ impl BrowserTabsWidget {
     /// Opened afresh: show the active tab's page again.
     pub(crate) fn on_enter(&mut self) {
         self.page_start = None;
-        self.changed = true;
     }
 
     pub(crate) fn new() -> BrowserTabsWidget {
         BrowserTabsWidget {
-            changed: true,
             favicons: HashMap::new(),
             overlay: false,
             page_start: None,
+            drawn_active: None,
             strip_start: std::cell::Cell::new(None),
             page_size: std::cell::Cell::new(1),
             pressed_x: None,
@@ -90,26 +89,14 @@ impl BrowserTabsWidget {
         }
     }
 
-    pub(crate) fn needs_redraw(&self, store: &Store) -> bool {
-        self.changed
-            || store.is_dirty(key::BROWSER_TABS_AVAILABLE).unwrap_or(false)
-            || store.is_dirty(key::BROWSER_TABS_JSON).unwrap_or(false)
-            || store
-                .is_dirty(key::BROWSER_TABS_ACTIVE_INDEX)
-                .unwrap_or(false)
-    }
-
     pub(crate) fn on_release(&mut self) {
-        if self.pressed_x.take().is_some() {
-            self.changed = true;
-        }
+        self.pressed_x = None;
     }
 
     pub(crate) fn on_press(&mut self, x: f64, region: &Region, store: &Store) -> Option<Action> {
         let tabs = read_tabs(store);
         let chips = self.chips(region, &tabs);
         let (chip, _) = chips.iter().find(|(_, (l, r))| x >= *l && x <= *r)?;
-        self.changed = true;
         // Light the touched chip until release. Not the all-tabs chip: it
         // hands off to the overlay, so its release never comes back here.
         self.pressed_x = (!matches!(chip, Chip::More)).then_some(x);
@@ -142,7 +129,9 @@ impl BrowserTabsWidget {
             c.fill()?;
         }
         let damage = damage(region, complete_redraw);
-        if store.is_dirty(key::BROWSER_TABS_ACTIVE_INDEX).unwrap_or(false) {
+        let active = store.number(key::BROWSER_TABS_ACTIVE_INDEX).ok();
+        if active != self.drawn_active {
+            self.drawn_active = active;
             self.page_start = None;
         }
 
@@ -154,14 +143,12 @@ impl BrowserTabsWidget {
                 theme::color::TEXT_FAINT,
                 theme::size::SMALL,
             );
-            self.changed = false;
             return Ok(damage);
         }
 
         let tabs = read_tabs(store);
         if tabs.is_empty() {
             theme::label(c, region, "No tabs", theme::color::TEXT_FAINT, theme::size::SMALL);
-            self.changed = false;
             return Ok(damage);
         }
 
@@ -197,7 +184,6 @@ impl BrowserTabsWidget {
                 }
             }
         }
-        self.changed = false;
         Ok(damage)
     }
 
@@ -277,9 +263,8 @@ impl BrowserTabsWidget {
     }
 }
 
-fn read_tabs(store: &Store) -> Vec<BrowserTab> {
-    let json = store.text(key::BROWSER_TABS_JSON).unwrap_or("[]");
-    serde_json::from_str(json).unwrap_or_default()
+fn read_tabs(store: &Store) -> std::rc::Rc<Vec<BrowserTab>> {
+    store.json(key::BROWSER_TABS_JSON)
 }
 
 /// "+N": the tabs that didn't fit, opening the all-tabs overlay.

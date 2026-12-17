@@ -12,7 +12,8 @@ use crate::widgets::status::{
 use crate::theme;
 use crate::widgets::t3code::{
     T3ApprovalButton, T3ApprovalOrigin, T3ApprovalSummary, T3OpenRequestButton, T3Gauge, T3GaugeSource, T3InteractionModeButton,
-    T3ModelButton, T3RuntimeModeButton, T3StopButton, T3UsageButton, T3DiffButton,
+    T3ModelButton, T3UsageButton, T3DiffButton,
+    T3ScriptsButton,
 };
 use crate::widgets::{
     BrightnessSlider, Button, Cell, DapContinuePauseButton, DbuiConnectionsWidget, KbdIllumSlider,
@@ -281,17 +282,26 @@ fn group_gap() -> Cell {
     }
 }
 
-/// T3 Code, while its window is focused: run state / Stop, plan mode,
-/// permission mode, model, context and usage-limit gauges, and a button for
-/// the shortcut overlay.
+/// Slack, while focused: the newest notification (tap to open it), the
+/// most frecent conversations other than the open one.
+fn slack_layer() -> Result<FunctionLayer> {
+    use crate::widgets::slack::{SlackConversationKey, SlackFeedKey};
+    let mut cells = vec![button_cell(SlackFeedKey::new(), 10), group_gap()];
+    for slot in 0..crate::slack::RANKED_SLOTS {
+        cells.push(button_cell(SlackConversationKey::new(slot), 5));
+    }
+    FunctionLayer::from_cells(cells).context("building the slack layer")
+}
+
+/// T3 Code, while its window is focused: model, context and usage-limit
+/// gauges, the diff, project scripts, and a button for the shortcut overlay.
 fn t3code_layer() -> Result<FunctionLayer> {
     FunctionLayer::from_cells(vec![
-        button_cell(T3StopButton::default(), 3),
-        button_cell(T3RuntimeModeButton, 4),
         button_cell(T3ModelButton, 4),
         button_cell(T3UsageButton, 6),
         group_gap(),
         button_cell(T3DiffButton::new(), 4),
+        button_cell(T3ScriptsButton::new(), 3),
         // Familiar glyphs, no captions: new thread, terminal, then the left
         // sidebar and right panel as one segmented pair.
         icon_key_cell("t3_new", vec![Key::LeftCtrl, Key::N], 2)?,
@@ -868,7 +878,7 @@ pub(crate) fn load_config() -> Result<(Config, LayerStore)> {
         Cell {
             stretch: 0,
             fixed: 110,
-            widget: Widget::Indicator(Box::new(HomeBattery::new())),
+            widget: Widget::Indicator(Box::new(HomeBattery)),
         },
         Cell {
             stretch: 1,
@@ -910,20 +920,9 @@ pub(crate) fn load_config() -> Result<(Config, LayerStore)> {
     registry.insert("terminal-pi".to_string(), terminal_pi_layer);
     registry.insert("app-launcher".to_string(), app_launcher_layer);
     registry.insert("vlc".to_string(), vlc_layer);
+    registry.insert("slack".to_string(), slack_layer()?);
     registry.insert("t3code".to_string(), t3code_layer()?);
     registry.insert("t3code-keys".to_string(), t3code_keys_layer()?);
-    // Permission chooser, least to most permissive.
-    registry.insert(
-        "t3code-runtime".to_string(),
-        FunctionLayer::from_cells(vec![
-            close_cell()?,
-            button_cell(crate::widgets::t3code::T3RuntimeChoice::new("approval-required"), 1),
-            button_cell(crate::widgets::t3code::T3RuntimeChoice::new("auto-accept-edits"), 1),
-            button_cell(crate::widgets::t3code::T3RuntimeChoice::new("auto"), 1),
-            button_cell(crate::widgets::t3code::T3RuntimeChoice::new("full-access"), 1),
-        ])
-        .context("building the t3code-runtime layer")?,
-    );
     registry.insert(
         "t3code-usage".to_string(),
         FunctionLayer::from_cells(vec![

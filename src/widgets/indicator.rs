@@ -6,15 +6,25 @@ use chrono::{
 };
 use librsvg_rebind::{prelude::HandleExt, Handle, Rectangle};
 
-use crate::battery::{get_battery_state, BatteryIconMode, BatteryImages, BatteryState};
+use crate::battery::{BatteryIconMode, BatteryImages, BatteryState};
 use crate::store::Store;
 use crate::widgets::button::try_load_image;
 use crate::widgets::{IndicatorBackend, Region};
 use crate::DEFAULT_ICON_SIZE;
 
-/// A passive clock readout. Renders white; the App drives its redraw via the
-/// minute/second boundary (see the main loop's `displays_time` complete-redraw),
-/// so `needs_redraw` stays false to avoid a redundant partial repaint.
+/// Align to the next wall-clock boundary, including the fractional second.
+pub(super) fn clock_time(store: &Store, seconds: bool) -> chrono::DateTime<Local> {
+    use chrono::Timelike;
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let now = Local::now();
+    let remaining = if seconds { 1 } else { 60 - now.second() };
+    let wait = Duration::from_secs(remaining.into())
+        .saturating_sub(Duration::from_nanos(now.nanosecond().into()));
+    store.request_frame_at(start + wait);
+    now
+}
+
 pub(crate) struct ClockIndicator {
     format: Vec<ChronoItem<'static>>,
     locale: Locale,
@@ -45,9 +55,9 @@ impl ClockIndicator {
 }
 
 impl IndicatorBackend for ClockIndicator {
-    fn draw_content(&self, c: &Context, r: &Region, _store: &Store) {
+    fn draw_content(&self, c: &Context, r: &Region, store: &Store) {
         c.set_source_rgb(1.0, 1.0, 1.0);
-        let current_time = Local::now();
+        let current_time = clock_time(store, self.shows_seconds());
         let formatted_time = current_time
             .format_localized_with_items(self.format.iter(), self.locale)
             .to_string();
@@ -58,13 +68,10 @@ impl IndicatorBackend for ClockIndicator {
         );
         c.show_text(&formatted_time).unwrap();
     }
-    fn needs_redraw(&self, _store: &Store) -> bool {
-        false
-    }
-    fn is_clock(&self) -> bool {
-        true
-    }
-    fn needs_faster_refresh(&self) -> bool {
+}
+
+impl ClockIndicator {
+    fn shows_seconds(&self) -> bool {
         self.format.iter().any(|item| {
             use chrono::format::{Item, Numeric};
             matches!(
@@ -77,11 +84,7 @@ impl IndicatorBackend for ClockIndicator {
     }
 }
 
-/// A passive battery readout, tinted by charge state. Polled, not event-driven,
-/// so `needs_redraw` is always true: on a battery layer the cell repaints every
-/// loop iteration (the same cadence as today's per-iteration mark).
 pub(crate) struct BatteryIndicator {
-    device: String,
     mode: BatteryIconMode,
     images: BatteryImages,
 }
@@ -95,7 +98,6 @@ impl BatteryIndicator {
     }
 
     pub(crate) fn new(
-        battery: String,
         battery_mode: String,
         theme: Option<impl AsRef<str>>,
     ) -> Result<BatteryIndicator> {
@@ -136,7 +138,6 @@ impl BatteryIndicator {
             }
         };
         Ok(BatteryIndicator {
-            device: battery,
             mode: battery_mode,
             images: BatteryImages {
                 plain,
@@ -149,8 +150,8 @@ impl BatteryIndicator {
     /// Set the cairo source to the charge-state colour — green charging, red low,
     /// white otherwise — so the readout still conveys charge state now that there
     /// is no coloured chrome box behind it.
-    fn set_content_color(&self, c: &Context) {
-        match get_battery_state(&self.device).1 {
+    fn set_content_color(c: &Context, state: BatteryState) {
+        match state {
             BatteryState::Charging => c.set_source_rgb(0.25, 0.85, 0.35),
             BatteryState::Low => c.set_source_rgb(0.95, 0.25, 0.25),
             BatteryState::NotCharging => c.set_source_rgb(1.0, 1.0, 1.0),
@@ -159,14 +160,16 @@ impl BatteryIndicator {
 }
 
 impl IndicatorBackend for BatteryIndicator {
-    fn draw_content(&self, c: &Context, r: &Region, _store: &Store) {
-        self.set_content_color(c);
+    fn draw_content(&self, c: &Context, r: &Region, store: &Store) {
+        let Some((capacity, state)) = store.battery() else {
+            return;
+        };
+        Self::set_content_color(c, state);
         let height = r.height;
         let button_left_edge = r.left;
         let button_width = r.width.ceil() as u64;
         let y_shift = r.y_shift;
 
-        let (capacity, state) = get_battery_state(&self.device);
         let icons = &self.images;
         let icon = if self.mode.should_draw_icon() {
             Some(match state {
@@ -230,8 +233,5 @@ impl IndicatorBackend for BatteryIndicator {
             );
             c.show_text(&percent_str).unwrap();
         }
-    }
-    fn needs_redraw(&self, _store: &Store) -> bool {
-        true
     }
 }

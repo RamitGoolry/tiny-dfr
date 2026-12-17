@@ -36,6 +36,8 @@ mod mpris;
 mod nvim_bridge;
 mod pi_state;
 mod pixel_shift;
+mod slack;
+mod slack_directory;
 #[cfg(test)]
 mod preview;
 mod store;
@@ -200,14 +202,13 @@ fn real_main(drm: &mut DrmBackend) {
             let _ = app.render_error(drm, &e);
         }
 
-        handle_app_event(&mut app, AppEvent::Tick, &mut cfg_mgr, drm);
         if let Err(e) = app.render(drm) {
             eprintln!("render fallback failed: {e:#}");
         }
 
         match epoll.wait(
             &mut [EpollEvent::new(EpollFlags::EPOLLIN, 0)],
-            next_timeout_ms as u16,
+            app.frame_timeout(next_timeout_ms) as u16,
         ) {
             Err(Errno::EINTR) | Ok(_) => 0,
             e => e.expect("epoll wait failed"),

@@ -30,7 +30,6 @@ enum MediaPress {
 }
 
 pub(crate) struct MediaWidget {
-    pub(crate) changed: bool,
     active: Option<MediaPress>,
     /// The art URL last decoded, and its surface (None when it failed to load).
     art: Option<(String, Option<ImageSurface>)>,
@@ -52,8 +51,6 @@ pub(crate) struct MediaWidget {
     /// When that touch landed: on long media a near-thumb jump needs a
     /// deliberate hold (TAP_DWELL) before release commits it.
     tap_since: Option<std::time::Instant>,
-    /// Whether the pending jump was last drawn armed (repaint when it arms).
-    tap_drawn_armed: std::cell::Cell<bool>,
     /// An absolute scrub's target, shown under the finger and committed on
     /// release, so a touch that lands off target can be corrected first.
     preview: Option<f64>,
@@ -81,7 +78,6 @@ const FINE_GRAB_PX: f64 = 32.0;
 impl MediaWidget {
     pub(crate) fn new() -> MediaWidget {
         MediaWidget {
-            changed: true,
             active: None,
             art: None,
             expand_layer: None,
@@ -95,7 +91,6 @@ impl MediaWidget {
             fine: None,
             tap_pending: false,
             tap_since: None,
-            tap_drawn_armed: std::cell::Cell::new(false),
             preview: None,
             grab_media: None,
         }
@@ -120,19 +115,6 @@ impl MediaWidget {
 
     fn scrub_mode(&self) -> bool {
         self.expand_layer.is_none()
-    }
-
-    pub(crate) fn needs_redraw(&self, store: &Store) -> bool {
-        self.changed
-            || (self.tap_pending && self.tap_armed() != self.tap_drawn_armed.get())
-            || store.is_dirty(key::MEDIA_ACTIVE_TITLE).unwrap_or(false)
-            || store.is_dirty(key::MEDIA_ACTIVE_ARTIST).unwrap_or(false)
-            || store.is_dirty(key::MEDIA_ACTIVE_ART_URL).unwrap_or(false)
-            || store.is_dirty(key::MEDIA_ACTIVE_POSITION).unwrap_or(false)
-            || store.is_dirty(key::MEDIA_ACTIVE_LENGTH).unwrap_or(false)
-            || store.is_dirty(key::MEDIA_ACTIVE_TRACK_ID).unwrap_or(false)
-            || store.is_dirty(key::MEDIA_ACTIVE_STATUS).unwrap_or(false)
-            || store.is_dirty(key::BROWSER_MEDIA_ACTIVE).unwrap_or(false)
     }
 
     /// Whether seeking can work: a known length and a track id (MPRIS
@@ -190,7 +172,6 @@ impl MediaWidget {
                     self.tap_pending = false;
                     self.preview = None;
                     self.active = Some(MediaPress::Scrubber);
-                    self.changed = true;
                     return None;
                 }
                 // Just outside it (long media only, where a pixel is many
@@ -204,7 +185,6 @@ impl MediaWidget {
                         self.tap_since = Some(std::time::Instant::now());
                         self.preview = Some(seek);
                         self.active = Some(MediaPress::Scrubber);
-                        self.changed = true;
                         return None;
                     }
                 }
@@ -212,13 +192,11 @@ impl MediaWidget {
             if let Some(seek) = self.seek_from_x(x, region, store) {
                 self.active = Some(MediaPress::Scrubber);
                 self.preview = Some(seek);
-                self.changed = true;
                 return None;
             }
         }
         let press = self.hit_control(x, region, store)?;
         self.active = Some(press);
-        self.changed = true;
         Some(match press {
             MediaPress::Previous => Action::MediaPrevious,
             MediaPress::SkipBack => Action::MediaSeekBy(-SKIP_US),
@@ -236,7 +214,6 @@ impl MediaWidget {
                 self.cancel();
                 return None;
             }
-            self.changed = true;
             let (_, well, _) = self.layout(region, store);
             if x < well.0 - SLIDE_OFF_PX || x > well.1 + SLIDE_OFF_PX {
                 // Slid off onto × or the transport: abandon the scrub, and
@@ -289,9 +266,7 @@ impl MediaWidget {
         self.tap_pending = false;
         self.preview = None;
         self.grab_media = None;
-        if self.active.take().is_some() {
-            self.changed = true;
-        }
+        self.active = None;
     }
 
     /// A pending near-thumb jump has been held long enough to commit.
@@ -307,9 +282,7 @@ impl MediaWidget {
             self.preview = None;
         }
         self.tap_pending = false;
-        if self.active.take().is_some() {
-            self.changed = true;
-        }
+        self.active = None;
         // An absolute scrub lands where the finger lifted, if it's still the
         // same player and track.
         self.preview
@@ -412,7 +385,6 @@ impl MediaWidget {
             self.draw_progress(c, region, scrub, store)?;
         }
         self.draw_controls(c, region, &controls, store)?;
-        self.changed = false;
 
         if complete_redraw {
             Ok(vec![])
@@ -661,8 +633,8 @@ impl MediaWidget {
         c.arc(knob_x, cy, r, 0.0, std::f64::consts::TAU);
         c.fill()?;
         let armed = self.tap_armed();
-        self.tap_drawn_armed.set(armed);
         if self.tap_pending && !armed {
+            if let Some(start) = self.tap_since { store.request_frame_at(start + TAP_DWELL); }
             // Not yet held long enough to jump: a hollow target thumb.
             c.set_source_rgb(0.0, 0.0, 0.0);
             c.arc(knob_x, cy, r - 4.0, 0.0, std::f64::consts::TAU);
@@ -905,7 +877,6 @@ fn load_art(path: &str) -> Result<ImageSurface> {
         .into_rgba8();
     rgba_to_cairo_surface(image.as_raw(), image.width(), image.height())
 }
-
 
 #[cfg(test)]
 mod tests {

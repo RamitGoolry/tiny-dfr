@@ -8,8 +8,8 @@ use crate::theme::{self, color, size, Align, Rgb};
 use crate::widgets::{IndicatorBackend, Region};
 
 /// The nvim bridge's extras: diagnostics, git, debugger frame, test counts.
-fn extras(store: &Store) -> serde_json::Value {
-    serde_json::from_str(store.text(key::NVIM_EXTRAS_JSON).unwrap_or("")).unwrap_or_default()
+fn extras(store: &Store) -> std::rc::Rc<serde_json::Value> {
+    store.json(key::NVIM_EXTRAS_JSON)
 }
 
 fn count(v: &serde_json::Value, path: &str) -> u64 {
@@ -24,10 +24,6 @@ fn runs(c: &Context, r: &Region, mut x: f64, parts: &[(String, Rgb)]) -> f64 {
         x += w;
     }
     x
-}
-
-fn dirty(store: &Store, keys: &[&str]) -> bool {
-    keys.iter().any(|k| store.is_dirty(k).unwrap_or(false))
 }
 
 /// A rounded pill with dark text, sized to `text`, left edge at `x`.
@@ -135,10 +131,6 @@ impl IndicatorBackend for NvimStatus {
         }
         c.restore().unwrap();
     }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        dirty(store, &[key::NVIM_MODE, key::NVIM_FILE, key::NVIM_EXTRAS_JSON])
-    }
 }
 
 /// The debug session: a state dot and label, then the adapter.
@@ -195,10 +187,6 @@ impl IndicatorBackend for DapStatus {
             theme::draw_text(c, r, ax, 0.0, &adapter, tint, Align::Left);
         }
         c.restore().unwrap();
-    }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        dirty(store, &[key::NVIM_DAP_STATE, key::NVIM_DAP_ADAPTER, key::NVIM_EXTRAS_JSON])
     }
 }
 
@@ -328,10 +316,6 @@ impl IndicatorBackend for TestStatus {
         }
         c.restore().unwrap();
     }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        dirty(store, &[key::NVIM_EXTRAS_JSON])
-    }
 }
 
 /// Diagnostics in the current buffer: "2 errors  5 warnings"; tap jumps to
@@ -421,10 +405,6 @@ impl crate::widgets::ButtonBackend for DiagnosticsButton {
     fn on_release(&mut self, _store: &Store) -> Option<crate::action::Action> {
         None
     }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        dirty(store, &[key::NVIM_EXTRAS_JSON])
-    }
 }
 
 #[derive(Deserialize)]
@@ -440,8 +420,7 @@ pub(crate) struct DbStatus;
 
 impl IndicatorBackend for DbStatus {
     fn draw_content(&self, c: &Context, r: &Region, store: &Store) {
-        let json = store.text(key::NVIM_DBUI_CONNECTIONS_JSON).unwrap_or("[]");
-        let connections: Vec<DbConnection> = serde_json::from_str(json).unwrap_or_default();
+        let connections = store.json::<Vec<DbConnection>>(key::NVIM_DBUI_CONNECTIONS_JSON);
         let connected: Vec<&str> = connections
             .iter()
             .filter(|db| db.is_connected)
@@ -495,10 +474,6 @@ impl IndicatorBackend for DbStatus {
         theme::draw_text(c, r, x + 22.0, 0.0, &label, tint, Align::Left);
         c.restore().unwrap();
     }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        dirty(store, &[key::NVIM_DBUI_CONNECTIONS_JSON, key::NVIM_EXTRAS_JSON])
-    }
 }
 
 /// Risk colour for a database by its name: production red, staging amber.
@@ -518,8 +493,9 @@ pub(crate) struct HomeClock;
 
 impl IndicatorBackend for HomeClock {
     fn draw_content(&self, c: &Context, r: &Region, _store: &Store) {
+        let _now = super::indicator::clock_time(_store, false);
         #[cfg(not(test))]
-        let now = chrono::Local::now();
+        let now = _now;
         #[cfg(test)]
         let now = {
             use chrono::TimeZone;
@@ -540,42 +516,16 @@ impl IndicatorBackend for HomeClock {
         }
         c.restore().unwrap();
     }
-    fn needs_redraw(&self, _store: &Store) -> bool {
-        false
-    }
-    fn is_clock(&self) -> bool {
-        true
-    }
 }
 
 /// The home bar's battery: a drawn cell (green while charging, red when
 /// low) and the percentage, right-aligned. Empty on machines without one.
-pub(crate) struct HomeBattery {
-    device: Option<String>,
-}
-
-impl HomeBattery {
-    pub(crate) fn new() -> HomeBattery {
-        HomeBattery {
-            device: crate::battery::find_battery_device(),
-        }
-    }
-
-    fn state(&self) -> Option<(u32, crate::battery::BatteryState)> {
-        #[cfg(test)]
-        if self.device.is_none() {
-            return Some((82, crate::battery::BatteryState::Charging));
-        }
-        self.device
-            .as_deref()
-            .map(crate::battery::get_battery_state)
-    }
-}
+pub(crate) struct HomeBattery;
 
 impl IndicatorBackend for HomeBattery {
     fn draw_content(&self, c: &Context, r: &Region, _store: &Store) {
         use crate::battery::BatteryState;
-        let Some((pct, state)) = self.state() else {
+        let Some((pct, state)) = _store.battery() else {
             return;
         };
         let charging = state == BatteryState::Charging;
@@ -627,9 +577,6 @@ impl IndicatorBackend for HomeBattery {
         let tx = bx - 10.0 - tw;
         theme::draw_text(c, r, tx, tw, &text, text_color, Align::Left);
         c.restore().unwrap();
-    }
-    fn needs_redraw(&self, _store: &Store) -> bool {
-        true
     }
 }
 
@@ -701,10 +648,6 @@ impl crate::widgets::ButtonBackend for TestStopButton {
             None
         }
     }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        dirty(store, &[key::NVIM_EXTRAS_JSON])
-    }
 }
 
 /// A DB-layer key that depends on whether the current query buffer is bound
@@ -774,9 +717,5 @@ impl crate::widgets::ButtonBackend for DbBoundKey {
             Some(false) => self.unbound.on_cancel(store),
             None => None,
         }
-    }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        dirty(store, &[key::NVIM_EXTRAS_JSON])
     }
 }

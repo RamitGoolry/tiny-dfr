@@ -1,16 +1,21 @@
 //! Generic reactive state store for tiny-dfr runtime facts.
 //!
-//! The store is keyed by validated dotted [`StateKey`]s and keeps key-level dirty
-//! tracking. Widgets and app code use typed accessors so the rest of the codebase
-//! does not manually pattern-match [`Value`] everywhere.
+//! The store is keyed by validated dotted [`StateKey`]s and versions each change.
+//! Reads during layout and painting automatically subscribe the caller.
 use anyhow::{anyhow, Result};
 use std::{
-    collections::{HashMap, HashSet},
+    any::{Any, TypeId},
+    cell::RefCell,
+    collections::HashMap,
     fmt,
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
 };
 
 #[allow(dead_code)]
 pub(crate) mod key {
+    pub(crate) const BATTERY: &str = "hardware.battery";
     pub(crate) const HARDWARE_BRIGHTNESS: &str = "hardware.brightness";
     pub(crate) const HARDWARE_KBD_ILLUM: &str = "hardware.kbd_illum";
     pub(crate) const AUDIO_VOLUME: &str = "audio.volume";
@@ -72,6 +77,9 @@ pub(crate) mod key {
     pub(crate) const T3_RUNTIME_MODES: &str = "t3.thread.runtime_modes";
     pub(crate) const T3_INTERACTION_MODE: &str = "t3.thread.interaction_mode";
     pub(crate) const T3_MODEL: &str = "t3.thread.model";
+    /// Slack's notifications, frecent conversations and unread counts, as
+    /// JSON (see slack.rs `Slack::feed`).
+    pub(crate) const SLACK_FEED_JSON: &str = "slack.feed";
     /// Which harness runs the thread: its driver ("claudeAgent", "codex",
     /// "pi", …) plus the model slug, for the model key's provider mark.
     pub(crate) const T3_PROVIDER: &str = "t3.thread.provider";
@@ -79,6 +87,9 @@ pub(crate) mod key {
     pub(crate) const T3_CONTEXT_MAX: &str = "t3.context.max";
     pub(crate) const T3_DIFF_ADDED: &str = "t3.diff.added";
     pub(crate) const T3_DIFF_REMOVED: &str = "t3.diff.removed";
+    /// The focused thread's project scripts, as a JSON array of
+    /// `{id, name, icon}` in T3's menu order.
+    pub(crate) const T3_SCRIPTS_JSON: &str = "t3.scripts";
     /// Usage-limit windows of the focused thread's provider: `t3.limit.<n>.*`.
     pub(crate) const T3_LIMIT_SLOTS: usize = 2;
     /// `field` is one of `label`, `percent` (-1 when the slot is empty) or
@@ -177,42 +188,147 @@ fn validate_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Scalar runtime value. Composite JSON-like values can be added later when a
-/// source/widget needs them; for now sources should extract scalar fields into
-/// dotted keys.
+/// A source snapshot. JSON text is decoded lazily by Store::json.
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Value {
     Bool(bool),
     Number(f64),
     Text(String),
+    Battery(u32, crate::battery::BatteryState),
+}
+
+/// A snapshot of the signals read by one computation. Replaced on each
+/// evaluation, so conditional branches stop observing their old inputs.
+#[derive(Default)]
+pub(crate) struct Dependencies {
+    reads: HashMap<StateKey, u64>,
+    pub(crate) deadline: Option<Instant>,
+}
+
+impl Dependencies {
+    pub(crate) fn schedule(&mut self, at: Instant) {
+        self.deadline = Some(self.deadline.map_or(at, |old| old.min(at)));
+    }
+
+    pub(crate) fn stale(&self, store: &Store) -> bool {
+        self.deadline.is_some_and(|at| Instant::now() >= at)
+            || self.reads.iter().any(|(k, v)| store.version(k) != *v)
+    }
+}
+
+/// Lazy derived state. Only use Store inputs; local mutable state would
+/// need its own invalidation. Cached reads subscribe their caller as well.
+pub(crate) struct Memo<T> {
+    compute: fn(&Store) -> T,
+    cache: RefCell<Option<(T, Dependencies)>>,
+}
+
+impl<T: Clone> Memo<T> {
+    pub(crate) fn new(compute: fn(&Store) -> T) -> Self {
+        Self {
+            compute,
+            cache: RefCell::new(None),
+        }
+    }
+
+    pub(crate) fn get(&self, store: &Store) -> T {
+        if let Some((value, deps)) = self.cache.borrow().as_ref() {
+            if !deps.stale(store) {
+                for observer in store.observers.borrow_mut().iter_mut() {
+                    observer
+                        .reads
+                        .extend(deps.reads.iter().map(|(k, v)| (k.clone(), *v)));
+                }
+                if let Some(at) = deps.deadline {
+                    store.request_frame_at(at);
+                }
+                return value.clone();
+            }
+        }
+        let (value, deps) = store.track(|| (self.compute)(store));
+        self.cache.replace(Some((value.clone(), deps)));
+        value
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Store {
-    values: HashMap<StateKey, Value>,
-    dirty: HashSet<StateKey>,
+    values: HashMap<StateKey, (Value, u64)>,
+    observers: RefCell<Vec<Dependencies>>,
+    parsed: RefCell<HashMap<StateKey, HashMap<TypeId, Rc<dyn Any>>>>,
 }
 
 impl Store {
+    fn observe(&self, key: &StateKey) {
+        for deps in self.observers.borrow_mut().iter_mut() {
+            deps.reads.insert(key.clone(), self.version(key));
+        }
+    }
+
+    fn version(&self, key: &StateKey) -> u64 {
+        self.values.get(key).map_or(0, |(_, version)| *version)
+    }
+
+    pub(crate) fn track<T>(&self, compute: impl FnOnce() -> T) -> (T, Dependencies) {
+        self.observers.borrow_mut().push(Dependencies::default());
+        let result = compute();
+        (result, self.observers.borrow_mut().pop().unwrap())
+    }
+
+    /// One-shot wakeup for the observing layout or widget. Drawing again
+    /// replaces the request, so an animation can stop by omitting it.
+    pub(crate) fn request_frame_at(&self, at: Instant) {
+        for deps in self.observers.borrow_mut().iter_mut() {
+            deps.schedule(at);
+        }
+    }
+
     pub(crate) fn new() -> Store {
         Store::default()
     }
 
     pub(crate) fn set(&mut self, key: impl TryInto<StateKey>, value: Value) -> Result<()> {
         let key = key.try_into().map_err(|_| anyhow!("invalid state key"))?;
-        if self.values.get(&key) != Some(&value) {
-            self.values.insert(key.clone(), value);
-            self.dirty.insert(key);
+        if self.values.get(&key).map(|(v, _)| v) != Some(&value) {
+            // Layers can be reused across different Stores (e.g. previews).
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            self.parsed.get_mut().remove(&key);
+            self.values
+                .insert(key, (value, NEXT.fetch_add(1, Ordering::Relaxed)));
         }
         Ok(())
+    }
+
+    /// Share a decoded snapshot across all readers of a source. Read the
+    /// signal even on cache hits so each caller subscribes independently.
+    pub(crate) fn json<T: serde::de::DeserializeOwned + Default + 'static>(
+        &self,
+        name: &str,
+    ) -> Rc<T> {
+        let Ok(text) = self.text(name) else {
+            return Rc::default();
+        };
+        let key = StateKey::new(name).expect("validated by text");
+        let mut cache = self.parsed.borrow_mut();
+        let entry = cache
+            .entry(key)
+            .or_default()
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| Rc::new(serde_json::from_str::<T>(text).unwrap_or_default()));
+        entry
+            .clone()
+            .downcast()
+            .expect("cache indexed by decoded type")
     }
 
     #[allow(dead_code)]
     pub(crate) fn value(&self, key: &str) -> Result<&Value> {
         let key = StateKey::new(key)?;
+        self.observe(&key);
         self.values
             .get(&key)
+            .map(|(value, _)| value)
             .ok_or_else(|| anyhow!("missing Store key `{key}`"))
     }
 
@@ -234,6 +350,13 @@ impl Store {
             .join("\u{1f}")
     }
 
+    pub(crate) fn battery(&self) -> Option<(u32, crate::battery::BatteryState)> {
+        match self.value(key::BATTERY).ok()? {
+            Value::Battery(percent, state) => Some((*percent, *state)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn number(&self, key: &str) -> Result<f64> {
         match self.value(key)? {
             Value::Number(value) => Ok(*value),
@@ -249,21 +372,6 @@ impl Store {
             Value::Text(value) => Ok(value),
             other => Err(anyhow!("Store key `{key}` expected text, found {other:?}")),
         }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn is_dirty(&self, key: &str) -> Result<bool> {
-        let key = StateKey::new(key)?;
-        Ok(self.dirty.contains(&key))
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn dirty_keys(&self) -> impl Iterator<Item = &StateKey> {
-        self.dirty.iter()
-    }
-
-    pub(crate) fn clear_dirty(&mut self) {
-        self.dirty.clear();
     }
 }
 
@@ -313,19 +421,63 @@ mod tests {
     }
 
     #[test]
-    fn tracks_dirty_keys_until_cleared() {
+    fn branches_and_missing_inputs_are_tracked_even_on_memo_hits() {
         let mut store = Store::new();
-        store.set("audio.volume", Value::Number(0.25)).unwrap();
-        assert!(store.is_dirty("audio.volume").unwrap());
-        assert_eq!(store.dirty_keys().count(), 1);
+        let selected = Memo::new(|s| {
+            if s.bool("toggle").unwrap_or(false) {
+                s.number("a").ok()
+            } else {
+                s.number("b").ok()
+            }
+        });
+        assert_eq!(selected.get(&store), None);
+        let (_, old) = store.track(|| selected.get(&store));
+        store.set("a", Value::Number(2.)).unwrap();
+        assert!(!old.stale(&store));
+        store.set("toggle", Value::Bool(true)).unwrap();
+        assert!(old.stale(&store));
+        let (value, current) = store.track(|| selected.get(&store));
+        assert_eq!(value, Some(2.));
+        store.set("b", Value::Number(3.)).unwrap();
+        store.set("a", Value::Number(2.)).unwrap();
+        assert!(!current.stale(&store));
+        store.set("a", Value::Number(4.)).unwrap();
+        assert!(current.stale(&store));
+    }
 
-        store.clear_dirty();
-        assert!(!store.is_dirty("audio.volume").unwrap());
+    #[test]
+    fn deadlines_are_scoped_and_one_shot() {
+        let store = Store::new();
+        let now = Instant::now();
+        let (_, first) = store.track(|| {
+            store.request_frame_at(now);
+            store.request_frame_at(now + std::time::Duration::from_secs(5));
+        });
+        assert_eq!(first.deadline, Some(now));
+        assert!(first.stale(&store));
+        let (_, next) = store.track(|| ());
+        assert!(!next.stale(&store));
+    }
 
-        store.set("audio.volume", Value::Number(0.25)).unwrap();
-        assert!(!store.is_dirty("audio.volume").unwrap());
-
-        store.set("audio.volume", Value::Number(0.5)).unwrap();
-        assert!(store.is_dirty("audio.volume").unwrap());
+    #[test]
+    fn json_cache_subscribes_each_reader_and_expires_on_change() {
+        let mut store = Store::new();
+        let set = |s: &mut Store, input: &str| s.set("data", Value::Text(input.into())).unwrap();
+        set(&mut store, "[1]");
+        let first = store.json::<Vec<u32>>("data");
+        let (second, deps) = store.track(|| store.json::<Vec<u32>>("data"));
+        assert!(Rc::ptr_eq(&first, &second));
+        set(&mut store, "[1]");
+        assert!(Rc::ptr_eq(&first, &store.json("data")));
+        assert_eq!(
+            *store.json::<serde_json::Value>("data"),
+            serde_json::json!([1])
+        );
+        set(&mut store, "invalid");
+        assert!(deps.stale(&store));
+        assert!(store.json::<Vec<u32>>("data").is_empty());
+        set(&mut store, "[2]");
+        assert_eq!(*store.json::<Vec<u32>>("data"), [2]);
+        assert_eq!(*first, [1]);
     }
 }

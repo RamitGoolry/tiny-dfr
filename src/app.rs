@@ -7,7 +7,6 @@ use ::input::event::{
 };
 use anyhow::{anyhow, Context as AnyhowContext, Result};
 use cairo::{Context, Format, ImageSurface};
-use chrono::{Local, Timelike};
 use input_linux::{uinput::UInputHandle, EventKind, Key};
 use input_linux_sys::{input_id, uinput_setup};
 use libc::c_char;
@@ -57,6 +56,7 @@ const TERMINAL_PI_LAYER: &str = "terminal-pi";
 const APP_LAUNCHER_LAYER: &str = "app-launcher";
 const VLC_LAYER: &str = "vlc";
 const T3_LAYER: &str = "t3code";
+const SLACK_LAYER: &str = "slack";
 const T3_APPROVAL_LAYER: &str = "t3code-approval";
 const T3_QUESTION_LAYER: &str = "t3code-question";
 /// Hyprland window class of the T3 Code desktop app (lowercased).
@@ -95,6 +95,7 @@ pub(crate) struct App {
     nvim: NvimBridgeClient,
     pi_state: PiStateClient,
     t3: T3Client,
+    slack: crate::slack::Slack,
     uinput: UInputHandle<File>,
     cfg: Config,
     width: u16,
@@ -104,12 +105,13 @@ pub(crate) struct App {
     surface: ImageSurface,
     screenshot_requested: bool,
     needs_complete_redraw: bool,
+    drawn_layers: Vec<String>,
     /// Last resolved layer name, for the `LAYER {} -> {}` transition log.
     prev_active: String,
     /// Last terminal context signature, for focused Ghostty/tmux diagnostics.
     prev_terminal: String,
-    /// The time-display redraw throttle: the last second/minute we redrew at.
-    last_redraw_ts: u32,
+    battery_device: Option<String>,
+    next_battery_sample: Instant,
     /// Timestamp of the last Fn press, for the double-press layer-swap timing.
     last: Instant,
 }
@@ -278,6 +280,15 @@ fn store_t3_values(runtime: &mut Store, state: T3State) -> Result<()> {
     runtime.set(key::T3_CONTEXT_MAX, Value::Number(state.context_max))?;
     runtime.set(key::T3_DIFF_ADDED, Value::Number(state.diff_added))?;
     runtime.set(key::T3_DIFF_REMOVED, Value::Number(state.diff_removed))?;
+    let scripts: Vec<serde_json::Value> = state
+        .scripts
+        .iter()
+        .map(|s| serde_json::json!({"id": s.id, "name": s.name, "icon": s.icon, "running": s.running, "primary": s.primary}))
+        .collect();
+    runtime.set(
+        key::T3_SCRIPTS_JSON,
+        Value::Text(serde_json::Value::Array(scripts).to_string()),
+    )?;
     for slot in 0..key::T3_LIMIT_SLOTS {
         let window = state.limits.get(slot);
         runtime.set(
@@ -471,7 +482,6 @@ impl App {
                 .set(key, value)
                 .expect("built-in Store key must be valid");
         }
-        runtime.clear_dirty();
 
         // uinput virtual-device setup.
         uinput
@@ -511,14 +521,6 @@ impl App {
         .expect("failed to create the render surface");
         let rstate = ResolverState::default();
         let touches: HashMap<i32, TouchTarget> = HashMap::new();
-        let last_redraw_ts = {
-            let active = store.resolve(&rstate);
-            if store.get(&active).faster_refresh() {
-                Local::now().second()
-            } else {
-                Local::now().minute()
-            }
-        };
         App {
             store,
             runtime,
@@ -535,6 +537,7 @@ impl App {
             nvim,
             pi_state,
             t3,
+            slack: crate::slack::Slack::new(),
             uinput,
             cfg,
             width: geometry.width,
@@ -543,31 +546,36 @@ impl App {
             surface,
             screenshot_requested: false,
             needs_complete_redraw: true,
+            drawn_layers: Vec::new(),
             prev_active: String::new(),
             prev_terminal: String::new(),
-            last_redraw_ts,
+            battery_device: crate::battery::find_battery_device(),
+            next_battery_sample: Instant::now(),
             last,
         }
     }
 
     /// Refresh cheap hardware sources into the Store before render.
     pub(crate) fn refresh_sources(&mut self) -> Result<()> {
+        if let Some(device) = &self.battery_device {
+            if Instant::now() >= self.next_battery_sample {
+                let (percent, state) = crate::battery::get_battery_state(device);
+                self.runtime.set(key::BATTERY, Value::Battery(percent, state))?;
+                self.next_battery_sample = Instant::now() + Duration::from_secs(2);
+            }
+        }
         self.runtime.set(
             key::HARDWARE_BRIGHTNESS,
             Value::Number(self.backlight.display_level()),
         )?;
         self.runtime
             .set(key::HARDWARE_KBD_ILLUM, Value::Number(self.kbd.level()))?;
-        let old_center = self.center_layer().map(str::to_string);
-        let old_right = self.global_right_layer();
         self.refresh_browser_tabs(false)?;
         self.refresh_media()?;
         self.refresh_terminal()?;
         self.refresh_nvim_bridge()?;
         self.refresh_pi_state()?;
-        if old_center.as_deref() != self.center_layer() || old_right != self.global_right_layer() {
-            self.needs_complete_redraw = true;
-        }
+        self.refresh_slack()?;
         Ok(())
     }
 
@@ -591,7 +599,6 @@ impl App {
                     let full = LayerArea::full(self.width as i32, self.height as i32);
                     self.store.get_mut(&layer).on_cancel_at(btn, &self.runtime, full);
                     self.touches.insert(slot, TouchTarget::Button { layer, btn, inside: false });
-                    self.needs_complete_redraw = true;
                 }
             }
         }
@@ -711,11 +718,7 @@ impl App {
     }
 
     fn on_t3_changed(&mut self) -> Result<()> {
-        let old_center = self.center_layer().map(str::to_string);
         store_t3_values(&mut self.runtime, self.t3.state())?;
-        if old_center.as_deref() != self.center_layer() {
-            self.needs_complete_redraw = true;
-        }
         Ok(())
     }
 
@@ -729,6 +732,40 @@ impl App {
 
     fn is_t3_focused(&self) -> bool {
         self.focused_class_lower() == T3_WINDOW_CLASS
+    }
+
+    fn is_slack_focused(&self) -> bool {
+        self.focused_class_lower() == "slack"
+    }
+
+    fn refresh_slack(&mut self) -> Result<()> {
+        let title = self
+            .is_slack_focused()
+            .then(|| self.runtime.text(key::CONTEXT_FOCUS_TITLE).unwrap_or("").to_string());
+        if let Some(feed) = self.slack.refresh(true, title.as_deref()) {
+            self.runtime.set(key::SLACK_FEED_JSON, Value::Text(feed))?;
+        }
+        Ok(())
+    }
+
+    /// Open a conversation with a direct `slack://` link. Its ID comes from
+    /// Slack's own local cache; a name that isn't there (or is ambiguous)
+    /// opens nothing rather than guessing.
+    fn slack_open(&self, name: &str, channel: bool, workspace: &str) {
+        let teams = crate::slack_directory::workspace_teams();
+        let team = teams
+            .get(workspace)
+            .cloned()
+            .or_else(|| (teams.len() == 1).then(|| teams.values().next().cloned()).flatten());
+        let directory = crate::slack_directory::Directory::load();
+        match directory.resolve(name, channel, team.as_deref()) {
+            Some(target) => {
+                if let Err(err) = Command::new("xdg-open").arg(target.url()).spawn() {
+                    eprintln!("slack: couldn't open {name}: {err}");
+                }
+            }
+            None => eprintln!("slack: no single conversation named {name:?} in {workspace:?}"),
+        }
     }
 
     fn store_terminal(&mut self, state: TerminalState) -> Result<()> {
@@ -975,7 +1012,6 @@ impl App {
                 && self.rstate.modal.as_deref() == Some(TERMINAL_NVIM_DB_CONNECTIONS_LAYER)
             {
                 self.rstate.modal = None;
-                self.needs_complete_redraw = true;
             }
         } else {
             self.runtime
@@ -1020,7 +1056,6 @@ impl App {
             )?;
             if self.rstate.modal.as_deref() == Some(TERMINAL_NVIM_DB_CONNECTIONS_LAYER) {
                 self.rstate.modal = None;
-                self.needs_complete_redraw = true;
             }
         }
         Ok(())
@@ -1052,8 +1087,9 @@ impl App {
     /// `app_layers` config) and let it take precedence over the base layers. An
     /// unmapped class clears `app`, falling back to the base layer.
     pub(crate) fn on_focus(&mut self, class: &str, title: &str, window: &str) {
-        let old_center = self.center_layer().map(str::to_string);
-        let old_right = self.global_right_layer();
+        if class.eq_ignore_ascii_case(T3_WINDOW_CLASS) {
+            self.t3.set_window_title(title);
+        }
         let old_class = self.runtime.text(key::CONTEXT_FOCUS_CLASS).unwrap_or("").to_string();
         let window_changed = !window.is_empty() && window != self.focused_window;
         self.focused_window = window.to_string();
@@ -1088,9 +1124,6 @@ impl App {
             );
             self.rstate.app = new_app;
         }
-        if old_center.as_deref() != self.center_layer() || old_right != self.global_right_layer() {
-            self.needs_complete_redraw = true;
-        }
     }
 
     pub(crate) fn handle(&mut self, event: AppEvent, cfg_mgr: &mut ConfigManager) -> Result<()> {
@@ -1103,7 +1136,6 @@ impl App {
             AppEvent::ConfigReload => {
                 self.reload_config(cfg_mgr)?;
             }
-            AppEvent::Tick => self.tick(),
         }
         Ok(())
     }
@@ -1139,12 +1171,9 @@ impl App {
         }
     }
 
-    /// Compute the epoll wait: the time-to-next-minute, the pixel-shift cadence (whose
-    /// `update` may also flag a redraw), and the fast poll while a touch is in flight.
+    /// Source polling and hardware timers. UI deadlines are merged after paint.
     pub(crate) fn next_timeout(&mut self, touch_down: bool) -> i32 {
-        let now = Local::now();
-        let ms_left = ((60 - now.second()) * 1000) as i32;
-        let mut next_timeout_ms = min(ms_left, TIMEOUT_MS);
+        let mut next_timeout_ms = TIMEOUT_MS;
 
         if self.cfg.enable_pixel_shift {
             let (pixel_shift_needs_redraw, pixel_shift_next_timeout_ms) = self.pixel_shift.update();
@@ -1154,7 +1183,8 @@ impl App {
             next_timeout_ms = min(next_timeout_ms, pixel_shift_next_timeout_ms);
         }
 
-        if self.frame_faster_refresh() {
+        // Sample playback position while a media strip is visible.
+        if self.visible_layers().iter().any(|name| self.store.get(name).has_media()) {
             next_timeout_ms = min(next_timeout_ms, 1000);
         }
 
@@ -1167,45 +1197,19 @@ impl App {
             next_timeout_ms = min(next_timeout_ms, 500);
         }
 
+        // New Slack notifications arrive on a worker thread: look often
+        // enough while Slack is in front.
+        if self.is_slack_focused() {
+            next_timeout_ms = min(next_timeout_ms, 500);
+        }
+
         // A touch awaiting release is on a timer, not an fd event — poll fast
         // enough to catch it, else the loop sleeps up to TIMEOUT_MS and the
         // release (and the key-up it sends) lags by seconds.
-        // A pending approval arms after a delay: wake to repaint it armed.
-        if !self.runtime.text(key::T3_APPROVAL_REQUEST_ID).unwrap_or("").is_empty() {
-            next_timeout_ms = min(next_timeout_ms, 100);
-        }
-
         if touch_down {
             next_timeout_ms = min(next_timeout_ms, TOUCH_ACTIVE_POLL_MS);
         }
         next_timeout_ms
-    }
-
-    fn frame_faster_refresh(&self) -> bool {
-        self.rstate
-            .modal
-            .as_deref()
-            .is_some_and(|layer| self.store.get(layer).faster_refresh())
-            || self.store.get(GLOBAL_LEFT_LAYER).faster_refresh()
-            || self
-                .center_layer()
-                .is_some_and(|layer| self.store.get(layer).faster_refresh())
-            || self.store.get(self.global_right_layer()).faster_refresh()
-    }
-
-    /// Per-iteration time trigger: when the active layer shows the clock, force a full
-    /// redraw on each second/minute boundary it cares about.
-    pub(crate) fn tick(&mut self) {
-        let active = self.store.resolve(&self.rstate);
-        let current_ts = if self.store.get(&active).faster_refresh() {
-            Local::now().second()
-        } else {
-            Local::now().minute()
-        };
-        if self.store.get(&active).displays_time() && (current_ts != self.last_redraw_ts) {
-            self.needs_complete_redraw = true;
-            self.last_redraw_ts = current_ts;
-        }
     }
 
     /// Draw the active layer into `surface`, copy it into the drm fb, and push the
@@ -1215,7 +1219,6 @@ impl App {
             eprintln!("render failed: {err:#}");
             self.render_error(drm, &err)?;
         }
-        self.runtime.clear_dirty();
         Ok(())
     }
 
@@ -1252,11 +1255,10 @@ impl App {
                 eprintln!("screenshot failed: {err:#}");
             }
         }
-        let needs_redraw = if let Some(layer) = &modal {
-            self.needs_complete_redraw || self.store.get(layer).needs_redraw(&self.runtime)
-        } else {
-            self.frame_needs_redraw(width_i, height_i)
-        };
+        let visible = self.visible_layers();
+        self.needs_complete_redraw |= self.drawn_layers != visible;
+        let needs_redraw = self.needs_complete_redraw || visible.iter()
+            .any(|layer| self.store.get(layer).needs_redraw(&self.runtime));
         if !needs_redraw {
             return Ok(());
         }
@@ -1307,6 +1309,7 @@ impl App {
             clips.len(),
             self.needs_complete_redraw
         );
+        self.drawn_layers = visible;
         self.needs_complete_redraw = false;
         Ok(())
     }
@@ -1389,6 +1392,11 @@ impl App {
                         .registry
                         .contains_key(T3_LAYER)
                         .then_some(T3_LAYER)
+                } else if self.is_slack_focused() {
+                    self.store
+                        .registry
+                        .contains_key(SLACK_LAYER)
+                        .then_some(SLACK_LAYER)
                 } else if self.is_vlc_focused() {
                     self.store
                         .registry
@@ -1554,72 +1562,29 @@ impl App {
         }
     }
 
-    fn frame_needs_redraw(&self, width: i32, height: i32) -> bool {
-        if self.needs_complete_redraw {
-            return true;
+    fn visible_layers(&self) -> Vec<String> {
+        if let Some(modal) = self.full_bar_modal() {
+            return vec![modal];
         }
-        let (_left, _center, _right) = self.bar_areas(width, height);
-        self.store
-            .get(GLOBAL_LEFT_LAYER)
-            .needs_redraw(&self.runtime)
-            || self
-                .center_layer()
-                .is_some_and(|layer| self.store.get(layer).needs_redraw(&self.runtime))
-            || self
-                .runtime
-                .is_dirty(key::MEDIA_ACTIVE_PLAYER)
-                .unwrap_or(false)
-            || self
-                .runtime
-                .is_dirty(key::MEDIA_ACTIVE_TITLE)
-                .unwrap_or(false)
-            || self
-                .runtime
-                .is_dirty(key::CONTEXT_FOCUS_TITLE)
-                .unwrap_or(false)
-            || self
-                .runtime
-                .is_dirty(key::BROWSER_MEDIA_ACTIVE)
-                .unwrap_or(false)
-            || self.runtime.is_dirty(key::NVIM_DAP_ACTIVE).unwrap_or(false)
-            || self.runtime.is_dirty(key::NVIM_DAP_STATE).unwrap_or(false)
-            || self
-                .runtime
-                .is_dirty(key::NVIM_DAPUI_VISIBLE)
-                .unwrap_or(false)
-            || self
-                .runtime
-                .is_dirty(key::NVIM_NEOTEST_AVAILABLE)
-                .unwrap_or(false)
-            || self
-                .runtime
-                .is_dirty(key::NVIM_NEOTEST_SUMMARY_VISIBLE)
-                .unwrap_or(false)
-            || self
-                .runtime
-                .is_dirty(key::NVIM_DBUI_VISIBLE)
-                .unwrap_or(false)
-            || self
-                .runtime
-                .is_dirty(key::NVIM_DBUI_IN_BUFFER)
-                .unwrap_or(false)
-            || self
-                .runtime
-                .is_dirty(key::NVIM_DBUI_CONNECTIONS_JSON)
-                .unwrap_or(false)
-            || self.runtime.is_dirty(key::PI_MODEL).unwrap_or(false)
-            || self.runtime.is_dirty(key::PI_THINKING).unwrap_or(false)
-            || self.runtime.is_dirty(key::PI_MODEL_NAME).unwrap_or(false)
-            || self.runtime.is_dirty(key::PI_RUNNING).unwrap_or(false)
-            || self.runtime.is_dirty(key::PI_CONTEXT_PERCENT).unwrap_or(false)
-            || self
-                .runtime
-                .is_dirty(key::PI_WORKFLOW_MODE)
-                .unwrap_or(false)
-            || self
-                .store
-                .get(self.global_right_layer())
-                .needs_redraw(&self.runtime)
+        let mut layers = vec![GLOBAL_LEFT_LAYER.to_owned()];
+        if let Some(center) = self.center_layer() {
+            layers.push(center.to_owned());
+        }
+        if !self.right_hidden() {
+            layers.push(self.global_right_layer().to_owned());
+        }
+        layers
+    }
+
+    /// Called after rendering so newly requested frames affect this wait.
+    pub(crate) fn frame_timeout(&self, fallback: i32) -> i32 {
+        self.drawn_layers.iter()
+            .filter_map(|name| self.store.registry.get(name)?.next_frame())
+            .min()
+            .map_or(fallback, |at| {
+                let wait = at.saturating_duration_since(Instant::now());
+                wait.as_micros().div_ceil(1000).min(fallback as u128) as i32
+            })
     }
 
     fn draw_frame(
@@ -1725,11 +1690,7 @@ impl App {
                     }
                     self.last = Instant::now();
                 }
-                let fn_pressed = key.key_state() == KeyState::Pressed;
-                if self.rstate.fn_pressed != fn_pressed {
-                    self.rstate.fn_pressed = fn_pressed;
-                    self.needs_complete_redraw = true;
-                }
+                self.rstate.fn_pressed = key.key_state() == KeyState::Pressed;
             }
         }
     }
@@ -1932,7 +1893,6 @@ impl App {
             if let Err(err) = self.apply(action, 0.0) {
                 eprintln!("cancelling a hidden touch: {err:#}");
             }
-            self.needs_complete_redraw = true;
         }
     }
 
@@ -2027,7 +1987,6 @@ impl App {
                 if self.rstate.modal.as_deref() == Some("browser-tabs-overlay") {
                     self.rstate.modal = None;
                 }
-                self.needs_complete_redraw = true;
             }
             Action::LaunchApp(command) => {
                 Command::new("hyprctl")
@@ -2041,19 +2000,16 @@ impl App {
                     eprintln!("nvim bridge refused `{action}`: {err:#}");
                 }
                 self.refresh_nvim_bridge()?;
-                self.needs_complete_redraw = true;
             }
             Action::NvimBridge(action) => {
                 self.nvim.send_action(&action, self.terminal_nvim_pid())?;
                 self.refresh_nvim_bridge()?;
-                self.needs_complete_redraw = true;
             }
             Action::NvimDbConnect(db_key_name) => {
                 self.nvim
                     .send_db_connect(&db_key_name, self.terminal_nvim_pid())?;
                 self.refresh_nvim_bridge()?;
                 self.rstate.modal = None;
-                self.needs_complete_redraw = true;
             }
             Action::AppBridge {
                 app,
@@ -2082,7 +2038,6 @@ impl App {
                                 preferred_cwd.as_deref(),
                             )?;
                             self.refresh_pi_state()?;
-                            self.needs_complete_redraw = true;
                         }
                     } else if !fallback_keys.is_empty() {
                         self.emit_keys(&fallback_keys, edge == Edge::Press);
@@ -2093,6 +2048,9 @@ impl App {
             }
             Action::T3(command) => {
                 self.t3.send(command)?;
+            }
+            Action::SlackOpen { name, channel, workspace } => {
+                self.slack_open(&name, channel, &workspace);
             }
             Action::T3OpenThread(thread_id) => {
                 let env_id = self.runtime.text(key::T3_ENV_ID).unwrap_or("").to_string();
@@ -2113,7 +2071,6 @@ impl App {
                 }
                 self.rstate.under_modal = None;
                 self.rstate.modal = Some(layer);
-                self.needs_complete_redraw = true;
             }
             Action::PopLayer => {
                 if self.rstate.modal.is_some() {
@@ -2121,7 +2078,6 @@ impl App {
                 } else {
                     self.rstate.substates.pop();
                 }
-                self.needs_complete_redraw = true;
             }
             Action::OpenModal(target) => {
                 let slider_key = self.store.get(&target).slider_key()?;
@@ -2135,14 +2091,12 @@ impl App {
                 self.store.get_mut(&target).grab_slider(level, x);
                 self.touches
                     .insert(0, TouchTarget::Slider { layer: target });
-                self.needs_complete_redraw = true;
             }
             Action::CloseModal => {
                 if let Some(layer) = self.rstate.modal.take() {
                     self.store.get_mut(&layer).release_slider();
                 }
                 self.rstate.modal = self.rstate.under_modal.take();
-                self.needs_complete_redraw = true;
             }
         }
         Ok(())

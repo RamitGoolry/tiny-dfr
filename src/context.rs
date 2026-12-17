@@ -16,6 +16,7 @@ pub struct ContextListener {
     /// The focused window's address (`activewindowv2`): tells apart two
     /// windows of the same class.
     window: String,
+    seed: bool,
 }
 
 fn socket_path() -> Option<PathBuf> {
@@ -36,6 +37,7 @@ impl ContextListener {
             class: String::new(),
             title: String::new(),
             window: String::new(),
+            seed: true,
         }
     }
 
@@ -73,6 +75,7 @@ impl ContextListener {
     pub fn reconnect(&mut self) -> bool {
         if self.stream.is_none() {
             self.stream = Self::try_connect();
+            self.seed = true;
         }
         self.stream.is_some()
     }
@@ -81,6 +84,26 @@ impl ContextListener {
     /// changed (class may be empty when focus moves to an empty workspace).
     pub fn poll(&mut self) -> Option<(String, String, String)> {
         self.stream.as_ref()?;
+        // The event socket only sends changes. Seed after subscribing so
+        // starting the daemon in an already focused T3 window works too.
+        let mut seeded = false;
+        if std::mem::take(&mut self.seed) {
+            if let Ok(out) = std::process::Command::new("hyprctl")
+                .args(["activewindow", "-j"])
+                .output()
+            {
+                if let Ok(window) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    self.class = window["class"].as_str().unwrap_or("").to_owned();
+                    self.title = window["title"].as_str().unwrap_or("").to_owned();
+                    self.window = window["address"]
+                        .as_str()
+                        .unwrap_or("")
+                        .trim_start_matches("0x")
+                        .to_owned();
+                    seeded = true;
+                }
+            }
+        }
         let mut tmp = [0u8; 4096];
         let mut disconnected = false;
         loop {
@@ -105,7 +128,7 @@ impl ContextListener {
         if disconnected {
             self.stream = None;
         }
-        self.parse_lines()
+        (self.parse_lines() || seeded)
             .then(|| (self.class.clone(), self.title.clone(), self.window.clone()))
     }
 
@@ -121,6 +144,13 @@ impl ContextListener {
                     self.window = address.to_string();
                     changed = true;
                 }
+            } else if let Some(rest) = line.strip_prefix("windowtitlev2>>") {
+                if let Some((address, title)) = rest.split_once(',') {
+                    if address == self.window && title != self.title {
+                        self.title = title.to_owned();
+                        changed = true;
+                    }
+                }
             } else if let Some(rest) = line.strip_prefix("activewindow>>") {
                 let (class, title) = match rest.split_once(',') {
                     Some((c, t)) => (c.to_string(), t.to_string()),
@@ -134,5 +164,32 @@ impl ContextListener {
             }
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_active_windows_title_moves_focus() {
+        let mut listener = ContextListener {
+            stream: None,
+            buf: Vec::new(),
+            class: String::new(),
+            title: String::new(),
+            window: String::new(),
+            seed: false,
+        };
+        listener.buf.extend_from_slice(
+            b"activewindow>>T3,p / a\nactivewindowv2>>ab\nwindowtitlev2>>cd,p / b\n",
+        );
+        assert!(listener.parse_lines());
+        assert_eq!(listener.title, "p / a");
+        listener
+            .buf
+            .extend_from_slice(b"windowtitlev2>>ab,p / new, title\n");
+        assert!(listener.parse_lines());
+        assert_eq!(listener.title, "p / new, title");
     }
 }

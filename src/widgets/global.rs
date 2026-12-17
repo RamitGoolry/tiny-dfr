@@ -58,10 +58,6 @@ impl ButtonBackend for LevelButton {
     fn on_release(&mut self, _store: &Store) -> Option<Action> {
         None
     }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        store.is_dirty(self.level_key).unwrap_or(false)
-    }
 }
 
 /// Now playing, from anywhere: art and title; opens the media
@@ -136,12 +132,6 @@ impl ButtonBackend for NowPlayingButton {
     fn on_release(&mut self, _store: &Store) -> Option<Action> {
         None
     }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        store.is_dirty(key::MEDIA_ACTIVE_STATUS).unwrap_or(false)
-            || store.is_dirty(key::MEDIA_ACTIVE_ART_URL).unwrap_or(false)
-            || store.is_dirty(key::MEDIA_ACTIVE_TITLE).unwrap_or(false)
-    }
 }
 
 /// A stacked-tabs glyph with the open-tab count; opens the all-tabs overlay.
@@ -160,10 +150,6 @@ impl ButtonBackend for TabsButton {
 
     fn on_release(&mut self, _store: &Store) -> Option<Action> {
         None
-    }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        store.is_dirty(key::BROWSER_TABS_COUNT).unwrap_or(false)
     }
 }
 
@@ -196,9 +182,5 @@ impl ButtonBackend for MediaPlayPauseButton {
 
     fn on_release(&mut self, _store: &Store) -> Option<Action> {
         None
-    }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        store.is_dirty(key::MEDIA_ACTIVE_STATUS).unwrap_or(false)
     }
 }

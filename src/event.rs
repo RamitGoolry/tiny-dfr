@@ -8,5 +8,4 @@ pub(crate) enum AppEvent {
     Screenshot,
     T3Changed,
     ConfigReload,
-    Tick,
 }

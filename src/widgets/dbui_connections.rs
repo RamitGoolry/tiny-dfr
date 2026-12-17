@@ -16,7 +16,7 @@ const MIN_CHIP_WIDTH: f64 = 200.0;
 /// browser's tab overview.
 const PAGE_W: f64 = 106.0;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct DbConnection {
     name: String,
     key_name: String,
@@ -27,7 +27,6 @@ struct DbConnection {
 }
 
 pub(crate) struct DbuiConnectionsWidget {
-    changed: bool,
     /// First connection shown, once paged (else the connected one's page).
     page_start: Option<usize>,
 }
@@ -39,13 +38,12 @@ enum Chip {
 
 impl DbuiConnectionsWidget {
     pub(crate) fn new() -> DbuiConnectionsWidget {
-        DbuiConnectionsWidget { changed: true, page_start: None }
+        DbuiConnectionsWidget { page_start: None }
     }
 
     /// Opened afresh: show the connected database's page again.
     pub(crate) fn on_enter(&mut self) {
         self.page_start = None;
-        self.changed = true;
     }
 
     /// The first connection on the shown page: where it was paged to, else
@@ -96,15 +94,6 @@ impl DbuiConnectionsWidget {
         out
     }
 
-    pub(crate) fn needs_redraw(&self, store: &Store) -> bool {
-        self.changed
-            || store.is_dirty(key::NVIM_DBUI_AVAILABLE).unwrap_or(false)
-            || store
-                .is_dirty(key::NVIM_DBUI_CONNECTIONS_JSON)
-                .unwrap_or(false)
-            || store.is_dirty(key::NVIM_EXTRAS_JSON).unwrap_or(false)
-    }
-
     pub(crate) fn on_press(&mut self, x: f64, region: &Region, store: &Store) -> Option<Action> {
         let connections = read_connections(store);
         if connections.is_empty() {
@@ -118,12 +107,10 @@ impl DbuiConnectionsWidget {
             (Chip::Db(idx), _, _) => {
                 // Next time, open on the newly connected database's page.
                 self.page_start = None;
-                self.changed = true;
                 connections.get(idx).map(|db| Action::NvimDbConnect(db.key_name.clone()))
             }
             (Chip::Page(start), _, true) => {
                 self.page_start = Some(start);
-                self.changed = true;
                 None
             }
             _ => None,
@@ -154,14 +141,12 @@ impl DbuiConnectionsWidget {
 
         if !store.bool(key::NVIM_DBUI_AVAILABLE).unwrap_or(false) {
             theme::label(c, region, "Database UI not running", theme::color::TEXT_FAINT, theme::size::SMALL);
-            self.changed = false;
             return Ok(damage(region, complete_redraw, top, bot, radius));
         }
 
         let connections = read_connections(store);
         if connections.is_empty() {
             theme::label(c, region, "No connections configured", theme::color::TEXT_FAINT, theme::size::SMALL);
-            self.changed = false;
             return Ok(damage(region, complete_redraw, top, bot, radius));
         }
 
@@ -191,10 +176,8 @@ impl DbuiConnectionsWidget {
                 }
             }
         }
-        self.changed = false;
         Ok(damage(region, complete_redraw, top, bot, radius))
     }
-
 }
 
 /// Connections per page when paging (between the two page keys).
@@ -218,12 +201,10 @@ fn chip_bounds(left0: f64, width: f64, count: usize) -> Vec<(f64, f64)> {
 }
 
 fn read_connections(store: &Store) -> Vec<DbConnection> {
-    let json = store.text(key::NVIM_DBUI_CONNECTIONS_JSON).unwrap_or("[]");
-    let mut connections: Vec<DbConnection> = serde_json::from_str(json).unwrap_or_default();
+    let mut connections = (*store.json::<Vec<DbConnection>>(key::NVIM_DBUI_CONNECTIONS_JSON)).clone();
     // Selected is the buffer's own connection when the editor reports one
     // (an unbound buffer selects nothing); without that, the connected one.
-    let extras: serde_json::Value =
-        serde_json::from_str(store.text(key::NVIM_EXTRAS_JSON).unwrap_or("")).unwrap_or_default();
+    let extras = store.json::<serde_json::Value>(key::NVIM_EXTRAS_JSON);
     match extras.pointer("/db").filter(|d| !d.is_null()) {
         Some(db) => {
             let bound = db.get("key").and_then(|k| k.as_str()).unwrap_or("");

@@ -42,6 +42,7 @@ fn flag(s: &mut Store, k: &str, v: bool) {
 
 /// Data every scene shares: hardware levels, and nothing playing.
 fn base(s: &mut Store, _assets: &Path) {
+    s.set(key::BATTERY, Value::Battery(82, crate::battery::BatteryState::Charging)).unwrap();
     num(s, key::HARDWARE_BRIGHTNESS, 0.62);
     num(s, key::HARDWARE_KBD_ILLUM, 0.3);
     num(s, key::AUDIO_VOLUME, 0.45);
@@ -232,6 +233,7 @@ fn t3(s: &mut Store, running: bool) {
     num(s, key::T3_CONTEXT_MAX, 1_000_000.0);
     num(s, key::T3_DIFF_ADDED, 2361.0);
     num(s, key::T3_DIFF_REMOVED, 274.0);
+    text(s, key::T3_SCRIPTS_JSON, r#"[{"id":"install","name":"Install","icon":"build"}]"#);
     for (slot, (label, pct, resets)) in [("5-hour", 41.0, 8.0e6), ("Weekly", 8.0, 3.6e8)]
         .into_iter()
         .enumerate()
@@ -242,8 +244,40 @@ fn t3(s: &mut Store, running: bool) {
     }
 }
 
+fn slack_busy(s: &mut Store, _assets: &Path) {
+    let feed = serde_json::json!({
+        "notifications": [
+            {"who": "Priya Raman", "conversation": "eng-infra", "channel": true, "text": "Deploy to prod-eu is green — rolling the rest at 3pm unless anyone objects"},
+            {"who": "Marcus Lee", "conversation": "Marcus Lee", "channel": false, "text": "can you look at the touch bar PR?"},
+            {"who": "Dana", "conversation": "design-review", "channel": true, "text": "new mocks up"},
+        ],
+        "ranked": [
+            {"name": "eng-infra", "channel": true, "pending": true},
+            {"name": "Marcus Lee", "channel": false, "pending": true},
+            {"name": "design-review", "channel": true, "pending": true},
+            {"name": "random", "channel": true, "pending": false},
+        ],
+        "current": "general", "unreads": 7, "mentions": 2,
+    });
+    text(s, key::SLACK_FEED_JSON, &feed.to_string());
+}
+
+fn slack_quiet(s: &mut Store, _assets: &Path) {
+    let feed = serde_json::json!({
+        "notifications": [],
+        "ranked": [
+            {"name": "general", "channel": true, "pending": false},
+            {"name": "Marcus Lee", "channel": false, "pending": false},
+        ],
+        "current": "eng-infra", "unreads": 3, "mentions": 0,
+    });
+    text(s, key::SLACK_FEED_JSON, &feed.to_string());
+}
+
 fn t3_pi_thread(s: &mut Store, _assets: &Path) {
     t3(s, false);
+    // A project without scripts: the remaining keys share the row.
+    text(s, key::T3_SCRIPTS_JSON, "[]");
     text(s, key::T3_MODEL, "vllm/pennyroyal");
     text(s, key::T3_PROVIDER, "pi/vllm/pennyroyal");
 }
@@ -253,6 +287,18 @@ fn pi_antigravity(s: &mut Store, assets: &Path) {
     text(s, key::PI_MODEL, "gemini-3.5-pro");
     text(s, key::PI_MODEL_NAME, "Gemini 3.5 Pro");
     text(s, key::PI_PROVIDER, "google-antigravity");
+}
+
+fn t3_scripts(s: &mut Store, _assets: &Path) {
+    t3(s, false);
+    let scripts = serde_json::json!([
+        {"id": "dev", "name": "Dev server", "icon": "play"},
+        {"id": "test", "name": "Test", "icon": "test", "running": true, "primary": true},
+        {"id": "lint", "name": "Lint", "icon": "lint"},
+        {"id": "install", "name": "Install", "icon": "build"},
+        {"id": "setup", "name": "Setup env", "icon": "configure"},
+    ]);
+    text(s, key::T3_SCRIPTS_JSON, &scripts.to_string());
 }
 
 fn t3_running(s: &mut Store, _assets: &Path) {
@@ -368,7 +414,10 @@ fn scenes() -> Vec<Scene> {
         scene("nvim-db-unbound", "DB layer: two connections open, this query buffer bound to neither", Some("terminal-nvim-db"), "global-right", nvim_db_unbound),
         scene("nvim-db-crowded", "DB chooser: three open, this buffer bound to prod-replica-eu-west-2 (page 2), long similar names", Some("terminal-nvim-db-connections"), "global-right", nvim_db_crowded),
         scene("t3-pi-thread", "T3 Code: a thread run by Pi", Some("t3code"), "global-right", t3_pi_thread),
+        scene("t3-scripts", "T3 Code: five scripts, Test last run from T3 and still running", Some("t3code"), "global-right", t3_scripts),
         scene("ghostty-pi-antigravity", "Pi in Ghostty on a Google Antigravity model", Some("terminal-pi"), "global-right", pi_antigravity),
+        scene("slack-busy", "Slack: three new notifications, frecent conversations", Some("slack"), "global-right", slack_busy),
+        scene("slack-quiet", "Slack: nothing new, 3 unread, two frecent conversations", Some("slack"), "global-right", slack_quiet),
         scene("browser-tabs-same-site", "Tab overview: six docs pages from one site", Some("browser-tabs-overlay"), "global-right", browser_tabs_same_site),
     ]
 }

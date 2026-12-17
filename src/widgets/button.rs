@@ -28,7 +28,6 @@ pub(crate) enum ButtonImage {
 /// highlight (`active`, governed by `sticky`). The behavior — what it draws and
 /// what it emits — lives in the `backend`.
 pub(crate) struct Button {
-    pub(crate) changed: bool,
     pub(crate) active: bool,
     /// A local latch: when set, a press toggles `active` and it stays after
     /// release. Always false for now (no config yet) — preserving today's
@@ -267,7 +266,6 @@ impl DapContinuePauseButton {
     fn running(store: &Store) -> bool {
         store.text(key::NVIM_DAP_STATE).unwrap_or("") == "running"
     }
-
 }
 
 impl ButtonBackend for DapContinuePauseButton {
@@ -293,10 +291,6 @@ impl ButtonBackend for DapContinuePauseButton {
 
     fn on_release(&mut self, _store: &Store) -> Option<Action> {
         None
-    }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        store.is_dirty(key::NVIM_DAP_STATE).unwrap_or(false)
     }
 }
 
@@ -412,10 +406,6 @@ impl ButtonBackend for PiStopButton {
         self.pressed_target = None;
         None
     }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        store.is_dirty(key::PI_RUNNING).unwrap_or(false) || store.is_dirty(key::PI_MODEL).unwrap_or(false)
-    }
 }
 
 const PI_MODEL_KEYS: [Key; 2] = [Key::LeftCtrl, Key::L];
@@ -448,12 +438,6 @@ impl ButtonBackend for PiModelButton {
 
     fn on_release(&mut self, _store: &Store) -> Option<Action> {
         pi_bridge("model.select", &PI_MODEL_KEYS, Edge::Release)
-    }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        store.is_dirty(key::PI_MODEL).unwrap_or(false)
-            || store.is_dirty(key::PI_MODEL_NAME).unwrap_or(false)
-            || store.is_dirty(key::PI_PROVIDER).unwrap_or(false)
     }
 }
 
@@ -523,10 +507,6 @@ impl ButtonBackend for PiThinkingButton {
     fn on_release(&mut self, _store: &Store) -> Option<Action> {
         pi_bridge("thinking.cycle", &PI_THINKING_KEYS, Edge::Release)
     }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        store.is_dirty(key::PI_THINKING).unwrap_or(false)
-    }
 }
 
 impl PiWorkflowModeButton {
@@ -570,10 +550,6 @@ impl ButtonBackend for PiWorkflowModeButton {
     fn on_release(&mut self, _store: &Store) -> Option<Action> {
         pi_bridge("workflow.toggle", &PI_MODE_KEYS, Edge::Release)
     }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        store.is_dirty(key::PI_WORKFLOW_MODE).unwrap_or(false)
-    }
 }
 
 /// Pi's context window use, as a meter.
@@ -594,11 +570,6 @@ impl crate::widgets::IndicatorBackend for PiContextGauge {
             (format!("{percent:.0}%"), Some(percent / 100.0))
         };
         crate::widgets::t3code::draw_meter(c, r, "Context", &value, fraction.map(|f| f.clamp(0.0, 1.0)));
-    }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        store.is_dirty(key::PI_CONTEXT_PERCENT).unwrap_or(false)
-            || store.is_dirty(key::PI_CONTEXT_TOKENS).unwrap_or(false)
     }
 }
 
@@ -640,10 +611,6 @@ impl ButtonBackend for MediaRateButton {
 
     fn on_release(&mut self, _store: &Store) -> Option<Action> {
         None
-    }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        store.is_dirty(key::MEDIA_ACTIVE_RATE).unwrap_or(false)
     }
 }
 
@@ -877,8 +844,7 @@ impl KeyButton {
     /// The current buffer number and its DB connection key ("" if none),
     /// as the Neovim bridge last reported them.
     fn query_target(store: &Store) -> Option<(i64, String)> {
-        let extras: serde_json::Value =
-            serde_json::from_str(store.text(key::NVIM_EXTRAS_JSON).ok()?).ok()?;
+        let extras = store.json::<serde_json::Value>(key::NVIM_EXTRAS_JSON);
         let buffer = extras.pointer("/db/buffer")?.as_i64()?;
         let db = extras.pointer("/db/key").and_then(|k| k.as_str()).unwrap_or("").to_string();
         Some((buffer, db))
@@ -1120,13 +1086,9 @@ impl ButtonBackend for KeyButton {
 }
 
 impl Button {
-    pub(crate) fn changed(&self, store: &Store) -> bool {
-        self.changed || self.backend.needs_redraw(store)
-    }
 
     pub(crate) fn new(backend: Box<dyn ButtonBackend>) -> Button {
         Button {
-            changed: false,
             active: false,
             sticky: false,
             backend,
@@ -1178,6 +1140,10 @@ impl Button {
     /// modal, which must not leave the trigger lit) and return the backend's
     /// effect. Idempotent — re-pressing an already-active button is a no-op, so a
     /// finger sliding within the button never re-emits.
+    pub(crate) fn hidden(&self, store: &Store) -> bool {
+        self.backend.hidden(store)
+    }
+
     pub(crate) fn on_press(&mut self, store: &Store) -> Option<Action> {
         let action = self.backend.on_press(store);
         if matches!(
@@ -1197,7 +1163,6 @@ impl Button {
             return None;
         }
         self.active = true;
-        self.changed = true;
         let key = match &action {
             Some(Action::Key(keys, _)) => keys.first().copied(),
             _ => None,
@@ -1215,7 +1180,6 @@ impl Button {
             return None;
         }
         self.active = false;
-        self.changed = true;
         self.backend.on_cancel(store)
     }
 
@@ -1224,7 +1188,6 @@ impl Button {
             return None;
         }
         self.active = false;
-        self.changed = true;
         let action = self.backend.on_release(store);
         let key = match &action {
             Some(Action::Key(keys, _)) => keys.first().copied(),
@@ -1258,7 +1221,6 @@ impl Button {
         theme::set(c, theme::color::TEXT);
         c.set_font_size(theme::size::LABEL);
         self.backend.draw_content(c, region, store);
-        self.changed = false;
 
         let clips = if complete_redraw {
             vec![]

@@ -55,10 +55,13 @@ pub(crate) enum Action {
         fallback_keys: Vec<Key>,
         edge: Edge,
     },
-    /// Send a command to the T3 Code server (stop, approve, change mode).
+    /// Send a command to the T3 Code server (approve, change mode, run a project script).
     T3(T3Command),
     /// Bring T3 Code forward on the given thread (`t3code://` deep link).
     T3OpenThread(String),
+    /// Open a Slack conversation directly (a `slack://` link from Slack's
+    /// local cache); never types into Slack.
+    SlackOpen { name: String, channel: bool, workspace: String },
     /// Open a named layer as a full-bar transient overlay.
     PushLayer(String),
     /// Close the current transient layer and return to the previous bar state.

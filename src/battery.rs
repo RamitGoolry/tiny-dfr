@@ -2,7 +2,7 @@ use std::fs;
 
 use librsvg_rebind::Handle;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BatteryState {
     NotCharging,
     Charging,

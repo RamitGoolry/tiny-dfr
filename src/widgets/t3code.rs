@@ -16,14 +16,6 @@ fn text(store: &Store, key: &str) -> String {
     store.text(key).unwrap_or("").to_string()
 }
 
-fn any_dirty(store: &Store, keys: &[&str]) -> bool {
-    keys.iter().any(|k| store.is_dirty(k).unwrap_or(false))
-}
-
-fn connected(store: &Store) -> bool {
-    store.bool(key::T3_CONNECTED).unwrap_or(false)
-}
-
 /// A check mark centred at (`cx`, `cy`), `size` px wide.
 pub(crate) fn check_mark(c: &Context, cx: f64, cy: f64, size: f64, color: Rgb) {
     theme::set(c, color);
@@ -81,101 +73,6 @@ pub(crate) fn icon_and_label_sized(
     c.restore().unwrap();
 }
 
-/// Run state, and Stop while a run is active.
-#[derive(Default)]
-pub(crate) struct T3StopButton {
-    /// The thread under the finger at touch-down.
-    pressed_thread: Option<String>,
-}
-
-fn running(store: &Store) -> bool {
-    store.bool(key::T3_THREAD_RUNNING).unwrap_or(false)
-}
-
-impl ButtonBackend for T3StopButton {
-    /// A finished run is a readout: touching it changes nothing.
-    fn shows_pressed(&self, store: &Store) -> bool {
-        running(store)
-    }
-
-    fn chrome(&self, store: &Store) -> Chrome {
-        // Only Stop is tappable; a finished run is a passive status readout.
-        if connected(store) && running(store) {
-            Chrome::Key
-        } else {
-            Chrome::Plain
-        }
-    }
-
-    fn draw_content(&self, c: &Context, r: &Region, store: &Store) {
-        if !connected(store) {
-            theme::label(c, r, "T3 offline", color::TEXT_FAINT, size::LABEL);
-            return;
-        }
-        if running(store) {
-            icon_and_label(c, r, 18.0, "Stop", color::TEXT, |cx, cy| {
-                theme::set(c, color::RED);
-                theme::rounded_rect(c, cx - 9.0, cy - 9.0, 18.0, 18.0, 3.0);
-                c.fill().unwrap();
-            });
-            return;
-        }
-        let (label, tone) = match store.text(key::T3_THREAD_STATUS).unwrap_or("") {
-            "completed" => ("Done", Some(color::GREEN)),
-            "failed" => ("Failed", Some(color::RED)),
-            "interrupted" | "cancelled" => ("Stopped", None),
-            "queued" | "preparing" | "starting" => ("Starting", None),
-            "waiting" => ("Waiting", Some(color::AMBER)),
-            "" => ("No thread", None),
-            _ => ("Idle", None),
-        };
-        match tone {
-            Some(tone) if label == "Done" => {
-                icon_and_label(c, r, 20.0, label, color::TEXT, |cx, cy| {
-                    check_mark(c, cx, cy, 20.0, tone)
-                });
-            }
-            Some(tone) => {
-                icon_and_label(c, r, 12.0, label, color::TEXT, |cx, cy| {
-                    theme::toggle_dot(c, cx, cy, true, tone)
-                });
-            }
-            None => theme::label(c, r, label, color::TEXT_DIM, size::LABEL),
-        }
-    }
-
-    fn on_press(&mut self, store: &Store) -> Option<Action> {
-        // Remember which thread was pressed; Stop commits on release inside
-        // the key, and only if that thread is still the one running.
-        // Only a Stop that's live at touch-down can act on release.
-        self.pressed_thread = running(store).then(|| text(store, key::T3_THREAD_ID));
-        None
-    }
-
-    fn on_release(&mut self, store: &Store) -> Option<Action> {
-        let pressed = self.pressed_thread.take()?;
-        let thread_id = text(store, key::T3_THREAD_ID);
-        (running(store) && !thread_id.is_empty() && thread_id == pressed)
-            .then_some(Action::T3(T3Command::Stop { thread_id }))
-    }
-
-    fn on_cancel(&mut self, _store: &Store) -> Option<Action> {
-        self.pressed_thread = None;
-        None
-    }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        any_dirty(
-            store,
-            &[
-                key::T3_CONNECTED,
-                key::T3_THREAD_RUNNING,
-                key::T3_THREAD_STATUS,
-            ],
-        )
-    }
-}
-
 /// Plan / default interaction mode toggle.
 pub(crate) struct T3InteractionModeButton {
     icon: Option<crate::widgets::button::ButtonImage>,
@@ -230,124 +127,6 @@ impl ButtonBackend for T3InteractionModeButton {
 
     fn on_release(&mut self, _store: &Store) -> Option<Action> {
         None
-    }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        any_dirty(store, &[key::T3_INTERACTION_MODE])
-    }
-}
-
-/// Label and risk colour (green = asks first, amber = acts unasked).
-fn runtime_mode_presentation(mode: &str) -> (&'static str, Rgb) {
-    match mode {
-        "approval-required" => ("Supervised", color::GREEN),
-        "auto-accept-edits" => ("Auto edits", color::ACCENT),
-        "auto" => ("Auto", color::AMBER),
-        "full-access" => ("Full access", color::AMBER),
-        _ => ("Access", color::TEXT_FAINT),
-    }
-}
-
-/// Permission mode, with a chevron: tap opens the chooser, so a more
-/// permissive mode is always a deliberate pick, never a side effect of cycling.
-pub(crate) struct T3RuntimeModeButton;
-
-impl ButtonBackend for T3RuntimeModeButton {
-    fn draw_content(&self, c: &Context, r: &Region, store: &Store) {
-        let (label, tone) =
-            runtime_mode_presentation(store.text(key::T3_RUNTIME_MODE).unwrap_or(""));
-        c.save().unwrap();
-        let (dot_w, gap, chevron_w) = (12.0, 10.0, 12.0);
-        let room = r.width - theme::PAD * 2.0 - dot_w - chevron_w - 2.0 * gap;
-        // Narrow (other keys took room): a short word beats a shrunken or
-        // cut one. The colour and the chooser carry the rest.
-        c.set_font_size(size::SMALL);
-        let label = if theme::text_width(c, label) > room {
-            match label {
-                "Supervised" => "Ask",
-                "Auto edits" => "Edits",
-                "Full access" => "Full",
-                other => other,
-            }
-        } else {
-            label
-        };
-        let label = theme::fit(c, label, room, size::LABEL);
-        let label_w = theme::text_width(c, &label);
-        let total = dot_w + gap + label_w + gap + chevron_w;
-        let x = r.left + ((r.width - total) / 2.0).round();
-        let cy = r.y_shift + r.height as f64 / 2.0;
-        theme::toggle_dot(c, x + dot_w / 2.0, cy, true, tone);
-        theme::draw_text(c, r, x + dot_w + gap, label_w, &label, color::TEXT, Align::Left);
-        chevron(c, x + total - chevron_w / 2.0, cy, color::TEXT_DIM);
-        c.restore().unwrap();
-    }
-
-    fn on_press(&mut self, store: &Store) -> Option<Action> {
-        (!text(store, key::T3_THREAD_ID).is_empty())
-            .then(|| Action::PushLayer("t3code-runtime".to_string()))
-    }
-
-    fn on_release(&mut self, _store: &Store) -> Option<Action> {
-        None
-    }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        any_dirty(store, &[key::T3_RUNTIME_MODE, key::T3_RUNTIME_MODES])
-    }
-}
-
-/// One permission mode in the chooser; the current one is lit. Modes the
-/// provider doesn't support are shown dimmed and do nothing.
-pub(crate) struct T3RuntimeChoice {
-    mode: &'static str,
-}
-
-impl T3RuntimeChoice {
-    pub(crate) fn new(mode: &'static str) -> T3RuntimeChoice {
-        T3RuntimeChoice { mode }
-    }
-
-    fn supported(&self, store: &Store) -> bool {
-        let modes = store.text(key::T3_RUNTIME_MODES).unwrap_or("");
-        modes.is_empty() || modes.split(',').any(|m| m == self.mode)
-    }
-}
-
-impl ButtonBackend for T3RuntimeChoice {
-    fn chrome(&self, store: &Store) -> Chrome {
-        if store.text(key::T3_RUNTIME_MODE).unwrap_or("") == self.mode {
-            Chrome::On
-        } else if self.supported(store) {
-            Chrome::Key
-        } else {
-            Chrome::Plain
-        }
-    }
-
-    fn draw_content(&self, c: &Context, r: &Region, store: &Store) {
-        let (label, tone) = runtime_mode_presentation(self.mode);
-        let (tint, tone) = if self.supported(store) {
-            (color::TEXT, tone)
-        } else {
-            (color::TEXT_FAINT, color::TEXT_FAINT)
-        };
-        icon_and_label(c, r, 12.0, label, tint, |cx, cy| theme::toggle_dot(c, cx, cy, true, tone));
-    }
-
-    fn on_press(&mut self, store: &Store) -> Option<Action> {
-        let thread_id = text(store, key::T3_THREAD_ID);
-        (self.supported(store) && !thread_id.is_empty()).then(|| {
-            Action::T3(T3Command::SetRuntimeMode { thread_id, mode: self.mode.to_string() })
-        })
-    }
-
-    fn on_release(&mut self, _store: &Store) -> Option<Action> {
-        None
-    }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        any_dirty(store, &[key::T3_RUNTIME_MODE, key::T3_RUNTIME_MODES])
     }
 }
 
@@ -449,10 +228,6 @@ impl ButtonBackend for T3ModelButton {
     fn on_release(&mut self, _store: &Store) -> Option<Action> {
         Some(Action::Key(MODEL_PICKER_KEYS.to_vec(), Edge::Release))
     }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        any_dirty(store, &[key::T3_MODEL, key::T3_PROVIDER])
-    }
 }
 
 /// Which number a [`T3Gauge`] shows.
@@ -466,22 +241,11 @@ pub(crate) enum T3GaugeSource {
 /// A labelled horizontal meter.
 pub(crate) struct T3Gauge {
     source: T3GaugeSource,
-    keys: Vec<String>,
 }
 
 impl T3Gauge {
     pub(crate) fn new(source: T3GaugeSource) -> T3Gauge {
-        let keys = match &source {
-            T3GaugeSource::Context => vec![
-                key::T3_CONTEXT_USED.to_string(),
-                key::T3_CONTEXT_MAX.to_string(),
-            ],
-            T3GaugeSource::Limit(slot) => ["label", "percent", "resets_at_ms"]
-                .iter()
-                .map(|field| key::t3_limit(*slot, field))
-                .collect(),
-        };
-        T3Gauge { source, keys }
+        T3Gauge { source }
     }
 
     /// (left label, right label, fill fraction or None for an empty slot).
@@ -521,7 +285,7 @@ impl T3Gauge {
                 // The window name can be long ("Weekly · Fable"); the numbers
                 // sit on the right so truncation never hides them.
                 let right = if resets > 0.0 {
-                    format!("{percent:.0}%  ·  resets {}", format_until(resets))
+                    format!("{percent:.0}%  ·  resets {}", format_until(store, resets))
                 } else {
                     format!("{percent:.0}%")
                 };
@@ -560,8 +324,15 @@ pub(crate) fn format_tokens(tokens: f64) -> String {
 }
 
 /// "45m", "7h", "3d" until `epoch_ms`.
-fn format_until(epoch_ms: f64) -> String {
-    let minutes = ((epoch_ms - Utc::now().timestamp_millis() as f64) / 60_000.0).max(0.0);
+fn format_until(store: &Store, epoch_ms: f64) -> String {
+    let remaining = epoch_ms - Utc::now().timestamp_millis() as f64;
+    let minutes = (remaining / 60_000.0).max(0.0);
+    // The rounded minute drops just after a half-minute boundary. Stop
+    // scheduling once the minimum label is reached.
+    if remaining.is_finite() && minutes >= 1.5 {
+        let ms = ((remaining - 30_000.0) % 60_000.0) as u64 + 1;
+        store.request_frame_at(std::time::Instant::now() + std::time::Duration::from_millis(ms));
+    }
     // Precise near a reset; coarser further out.
     let minutes = minutes.round().max(1.0);
     let (d, h, m) = ((minutes / 1440.0).floor(), ((minutes % 1440.0) / 60.0).floor(), minutes % 60.0);
@@ -584,11 +355,6 @@ impl IndicatorBackend for T3Gauge {
             return;
         };
         draw_meter(c, r, &name, &value, fraction);
-    }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        store.is_dirty(key::T3_CONNECTED).unwrap_or(false)
-            || self.keys.iter().any(|k| store.is_dirty(k).unwrap_or(false))
     }
 }
 
@@ -707,19 +473,6 @@ impl ButtonBackend for T3UsageButton {
     fn on_release(&mut self, _store: &Store) -> Option<Action> {
         None
     }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        let mut keys = vec![
-            key::T3_CONNECTED.to_string(),
-            key::T3_CONTEXT_USED.to_string(),
-            key::T3_CONTEXT_MAX.to_string(),
-        ];
-        for slot in 0..key::T3_LIMIT_SLOTS {
-            keys.push(key::t3_limit(slot, "percent"));
-            keys.push(key::t3_limit(slot, "label"));
-        }
-        keys.iter().any(|k| store.is_dirty(k).unwrap_or(false))
-    }
 }
 
 /// The Diff panel key, showing how much the thread has changed: "+2.4k −310".
@@ -829,20 +582,7 @@ impl ButtonBackend for T3DiffButton {
     fn on_release(&mut self, _store: &Store) -> Option<Action> {
         Some(Action::Key(Self::KEYS.to_vec(), Edge::Release))
     }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        any_dirty(store, &[key::T3_DIFF_ADDED, key::T3_DIFF_REMOVED])
-    }
 }
-
-const APPROVAL_KEYS: [&str; 6] = [
-    key::T3_APPROVAL_THREAD_ID,
-    key::T3_APPROVAL_REQUEST_ID,
-    key::T3_APPROVAL_KIND,
-    key::T3_APPROVAL_THREAD_TITLE,
-    key::T3_APPROVAL_DETAIL,
-    key::T3_APPROVAL_COUNT,
-];
 
 /// What the agent is asking and in which thread; tap to open that thread.
 pub(crate) struct T3ApprovalSummary;
@@ -1067,10 +807,6 @@ impl ButtonBackend for T3ApprovalSummary {
     fn on_release(&mut self, _store: &Store) -> Option<Action> {
         None
     }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        any_dirty(store, &APPROVAL_KEYS)
-    }
 }
 
 /// What is asking: the kind of request and its place in the queue
@@ -1138,10 +874,6 @@ impl ButtonBackend for T3ApprovalOrigin {
 
     fn on_release(&mut self, _store: &Store) -> Option<Action> {
         None
-    }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        any_dirty(store, &APPROVAL_KEYS)
     }
 }
 
@@ -1263,6 +995,11 @@ impl ButtonBackend for T3ApprovalButton {
 
     fn draw_content(&self, c: &Context, r: &Region, store: &Store) {
         let armed = self.armed(store);
+        if !armed {
+            if let Some((_, start)) = self.seen.borrow().as_ref() {
+                store.request_frame_at(*start + ARM_DELAY);
+            }
+        }
         self.drawn_armed.set(armed);
         let blocked = self.blocked();
         let label = match self.decision {
@@ -1338,10 +1075,6 @@ impl ButtonBackend for T3ApprovalButton {
             decision: self.decision,
         }))
     }
-
-    fn needs_redraw(&self, store: &Store) -> bool {
-        any_dirty(store, &APPROVAL_KEYS) || self.armed(store) != self.drawn_armed.get()
-    }
 }
 
 /// Opens the thread whose request needs the app (questions, sign-in).
@@ -1381,14 +1114,6 @@ mod tests {
     }
 
     use super::*;
-
-    #[test]
-    fn runtime_choices_follow_supported_modes() {
-        let mut store = Store::new();
-        store.set(key::T3_RUNTIME_MODES, crate::store::Value::Text("approval-required,full-access".into())).unwrap();
-        assert!(T3RuntimeChoice::new("full-access").supported(&store));
-        assert!(!T3RuntimeChoice::new("auto").supported(&store));
-    }
 
     #[test]
     fn approval_answers_only_what_was_pressed() {
@@ -1481,12 +1206,157 @@ mod tests {
 
     #[test]
     fn formats_time_until_reset() {
+        let store = Store::new();
         let now = Utc::now().timestamp_millis() as f64;
-        assert_eq!(format_until(now + 30.0 * 60_000.0), "30m");
-        assert_eq!(format_until(now + 5.0 * 3_600_000.0 + 1000.0), "5h");
-        assert_eq!(format_until(now + 135.0 * 60_000.0 + 1000.0), "2h 15m");
-        assert_eq!(format_until(now + 3.0 * 86_400_000.0 + 1000.0), "3d");
-        assert_eq!(format_until(now + 29.0 * 3_600_000.0 + 1000.0), "1d 5h");
-        assert_eq!(format_until(now - 1.0), "1m");
+        assert_eq!(format_until(&store, now + 30.0 * 60_000.0), "30m");
+        assert_eq!(format_until(&store, now + 5.0 * 3_600_000.0 + 1000.0), "5h");
+        assert_eq!(format_until(&store, now + 135.0 * 60_000.0 + 1000.0), "2h 15m");
+        assert_eq!(format_until(&store, now + 3.0 * 86_400_000.0 + 1000.0), "3d");
+        assert_eq!(format_until(&store, now + 29.0 * 3_600_000.0 + 1000.0), "1d 5h");
+        let (_, live) = store.track(|| format_until(&store, now + 600_000.0));
+        assert!(live.deadline.is_some());
+        let (label, expired) = store.track(|| format_until(&store, now - 1.0));
+        assert_eq!(label, "1m");
+        assert!(expired.deadline.is_none());
+    }
+}
+
+/// A project script of the focused thread, as published in `t3.scripts`.
+#[derive(Clone, Debug, PartialEq)]
+struct Script {
+    id: String,
+    name: String,
+    icon: String,
+    /// A run the bar started is still going.
+    running: bool,
+    /// The script T3's header button shows.
+    primary: bool,
+}
+
+fn scripts(store: &Store) -> Vec<Script> {
+    let list = store.json::<serde_json::Value>(key::T3_SCRIPTS_JSON);
+    let field = |s: &serde_json::Value, k: &str| s.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| Script {
+            id: field(s, "id"),
+            name: field(s, "name"),
+            icon: field(s, "icon"),
+            running: s.get("running").and_then(|v| v.as_bool()).unwrap_or(false),
+            primary: s.get("primary").and_then(|v| v.as_bool()).unwrap_or(false),
+        })
+        .filter(|s| !s.id.is_empty() && !s.name.is_empty())
+        .collect()
+}
+
+/// T3's script icons (play, test, lint, configure, build, debug), drawn like
+/// T3's own script menu.
+struct ScriptIcons(Vec<(&'static str, crate::widgets::button::ButtonImage)>);
+
+impl ScriptIcons {
+    const NAMES: [&'static str; 6] = ["play", "test", "lint", "configure", "build", "debug"];
+
+    fn load() -> ScriptIcons {
+        ScriptIcons(
+            Self::NAMES
+                .iter()
+                .filter_map(|name| {
+                    crate::widgets::button::try_load_image(format!("t3_script_{name}"), None::<&str>, 48, 48)
+                        .ok()
+                        .map(|image| (*name, image))
+                })
+                .collect(),
+        )
+    }
+
+    /// The script's icon, or play for one T3 doesn't know.
+    fn get(&self, icon: &str) -> Option<&crate::widgets::button::ButtonImage> {
+        let find = |name: &str| self.0.iter().find(|(n, _)| *n == name).map(|(_, i)| i);
+        find(icon).or_else(|| find("play"))
+    }
+
+    /// The script's icon centred at (`cx`, `cy`); a running script shows the
+    /// bar's activity dot in its place.
+    fn draw(&self, c: &Context, script: &Script, cx: f64, cy: f64) {
+        if script.running {
+            theme::toggle_dot(c, cx, cy, true, color::ACCENT);
+        } else if let Some(image) = self.get(&script.icon) {
+            let s = SCRIPT_ICON;
+            crate::widgets::button::draw_image(c, image, (cx - s / 2.0).round(), (cy - s / 2.0).round(), s, s);
+        }
+    }
+}
+
+const SCRIPT_ICON: f64 = 24.0;
+
+/// A script under the finger at touch-down: (thread, script id).
+type ScriptPress = (String, String);
+
+/// What a tap on a script would run now; nothing while it is still running.
+fn script_press(store: &Store, script: &Script) -> Option<ScriptPress> {
+    (!script.running).then(|| (text(store, key::T3_THREAD_ID), script.id.clone()))
+}
+
+fn run_script((thread_id, script_id): ScriptPress) -> Action {
+    Action::T3(T3Command::RunScript { thread_id, script_id })
+}
+
+/// The script T3's header button shows: the one last run from T3 in this
+/// project, by T3's own rule (see `t3code::primary_script`).
+fn primary(store: &Store) -> Option<Script> {
+    let list = scripts(store);
+    list.iter().find(|s| s.primary).cloned().or_else(|| list.into_iter().next())
+}
+
+/// The project's primary script, as on T3's header button: icon and name, a
+/// tap runs it. A run the bar started shows a dot until it finishes, and
+/// can't be started twice. Without scripts the key leaves the row.
+pub(crate) struct T3ScriptsButton {
+    icons: ScriptIcons,
+    primary: crate::store::Memo<Option<Script>>,
+    pressed: Option<ScriptPress>,
+}
+
+impl T3ScriptsButton {
+    pub(crate) fn new() -> T3ScriptsButton {
+        T3ScriptsButton { primary: crate::store::Memo::new(primary), icons: ScriptIcons::load(), pressed: None }
+    }
+
+    fn target(&self, store: &Store) -> Option<ScriptPress> {
+        self.primary.get(store).and_then(|script| script_press(store, &script))
+    }
+}
+
+impl ButtonBackend for T3ScriptsButton {
+    fn hidden(&self, store: &Store) -> bool {
+        self.primary.get(store).is_none()
+    }
+
+    fn shows_pressed(&self, store: &Store) -> bool {
+        self.target(store).is_some()
+    }
+
+    fn draw_content(&self, c: &Context, r: &Region, store: &Store) {
+        if let Some(script) = self.primary.get(store) {
+            icon_and_label(c, r, SCRIPT_ICON, &script.name, color::TEXT, |cx, cy| {
+                self.icons.draw(c, &script, cx, cy)
+            });
+        }
+    }
+
+    fn on_press(&mut self, store: &Store) -> Option<Action> {
+        self.pressed = self.target(store);
+        None
+    }
+
+    fn on_release(&mut self, store: &Store) -> Option<Action> {
+        let pressed = self.pressed.take()?;
+        (self.target(store).as_ref() == Some(&pressed)).then(|| run_script(pressed))
+    }
+
+    fn on_cancel(&mut self, _store: &Store) -> Option<Action> {
+        self.pressed = None;
+        None
     }
 }
