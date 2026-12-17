@@ -87,6 +87,10 @@ impl T3InteractionModeButton {
 }
 
 impl ButtonBackend for T3InteractionModeButton {
+    fn hidden(&self, store: &Store) -> bool {
+        store.bool(key::T3_REMOTE).unwrap_or(false)
+    }
+
     fn chrome(&self, store: &Store) -> theme::Chrome {
         if store.text(key::T3_INTERACTION_MODE).unwrap_or("") == "plan" {
             theme::Chrome::On
@@ -430,6 +434,10 @@ impl T3UsageButton {
 }
 
 impl ButtonBackend for T3UsageButton {
+    fn hidden(&self, store: &Store) -> bool {
+        store.bool(key::T3_REMOTE).unwrap_or(false) && Self::rows(store).is_empty()
+    }
+
     fn draw_content(&self, c: &Context, r: &Region, store: &Store) {
         let rows = Self::rows(store);
         if rows.is_empty() {

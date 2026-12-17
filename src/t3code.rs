@@ -20,6 +20,8 @@
 //! `Interrupt`), and every `Chunk` must be `Ack`ed or the stream stalls. These
 //! are internal to T3, so parsing here is deliberately tolerant: unknown kinds
 //! and missing fields are ignored rather than treated as errors.
+mod desktop;
+
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value as JsonValue};
 use std::{
@@ -418,6 +420,7 @@ pub(crate) struct T3LimitWindow {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct T3State {
     pub(crate) connected: bool,
+    pub(crate) remote: bool,
     pub(crate) environment_id: String,
     pub(crate) thread_id: String,
     pub(crate) thread_title: String,
@@ -498,6 +501,7 @@ struct T3Model {
     context_used: f64,
     context_max: f64,
     window_title: Option<String>,
+    remote_titles: HashMap<String, Option<T3State>>,
     git_diff: Option<(String, f64, f64)>,
     /// Request id -> what it asks (command, path, question), from thread items.
     approval_details: HashMap<String, String>,
@@ -953,6 +957,9 @@ impl T3Model {
     /// composed string so slashes inside either name are unambiguous.
     fn focused_thread_id(&self) -> Option<&str> {
         if let Some(title) = self.window_title.as_deref() {
+            if self.remote_titles.contains_key(title) {
+                return None;
+            }
             let mut matches = self.threads.iter().filter_map(|(id, thread)| {
                 let name = thread["title"].as_str()?.trim();
                 let project = self.projects.get(thread["projectId"].as_str()?)?["title"].as_str()?.trim();
@@ -971,6 +978,74 @@ impl T3Model {
             .map(|(id, _)| id.as_str())
     }
 
+    fn desktop_title(&self, thread: &JsonValue) -> Option<String> {
+        let name = thread["title"].as_str()?.trim();
+        let project = self.projects.get(thread["projectId"].as_str()?)?["title"].as_str()?.trim();
+        Some(format!("{project} / {name}"))
+    }
+
+    fn update_remotes(&mut self, environments: Vec<T3Model>) {
+        self.remote_titles.clear();
+        for remote in environments {
+            for (id, thread) in &remote.threads {
+                let Some(title) = remote.desktop_title(thread) else { continue };
+                let mut state = T3State { remote: true, ..T3State::default() };
+                remote.fill_thread(&mut state, id, thread);
+                if remote.context_thread == *id {
+                    state.context_used = remote.context_used;
+                    state.context_max = remote.context_max;
+                }
+                self.remote_titles.entry(title)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(state));
+            }
+        }
+    }
+
+    fn fill_thread(&self, state: &mut T3State, id: &str, thread: &JsonValue) {
+        let text = |key: &str| {
+            thread
+                .get(key)
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let instance = thread
+            .pointer("/modelSelection/instanceId")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let model_slug = thread
+            .pointer("/modelSelection/model")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let provider = self.providers.get(instance);
+        state.thread_id = id.to_string();
+        state.thread_title = text("title");
+        state.thread_status = text("status");
+        state.thread_running = thread.get("activeRunId").is_some_and(|v| !v.is_null());
+        state.runtime_mode = text("runtimeMode");
+        state.interaction_mode = text("interactionMode");
+        let driver = provider
+            .map(|p| p.driver.as_str())
+            .filter(|d| !d.is_empty())
+            .unwrap_or(instance);
+        state.provider = format!("{driver}/{model_slug}");
+        state.model = provider
+            .and_then(|p| p.models.get(model_slug))
+            .cloned()
+            .unwrap_or_else(|| model_slug.to_string());
+        let modes: Vec<&str> = match provider {
+            Some(p) if !p.runtime_modes.is_empty() => RUNTIME_MODES
+                .iter()
+                .copied()
+                .filter(|m| p.runtime_modes.iter().any(|s| s == m))
+                .collect(),
+            _ => RUNTIME_MODES.to_vec(),
+        };
+        state.runtime_modes = modes.join(",");
+        state.limits = provider.map(|p| p.limits.clone()).unwrap_or_default();
+    }
+
     fn derive(&self, connected: bool) -> T3State {
         let mut state = T3State {
             connected,
@@ -980,47 +1055,7 @@ impl T3Model {
 
         if let Some(id) = self.focused_thread_id() {
             let thread = &self.threads[id];
-            let text = |key: &str| {
-                thread
-                    .get(key)
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("")
-                    .to_string()
-            };
-            let instance = thread
-                .pointer("/modelSelection/instanceId")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("");
-            let model_slug = thread
-                .pointer("/modelSelection/model")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("");
-            let provider = self.providers.get(instance);
-            state.thread_id = id.to_string();
-            state.thread_title = text("title");
-            state.thread_status = text("status");
-            state.thread_running = thread.get("activeRunId").is_some_and(|v| !v.is_null());
-            state.runtime_mode = text("runtimeMode");
-            state.interaction_mode = text("interactionMode");
-            let driver = provider
-                .map(|p| p.driver.as_str())
-                .filter(|d| !d.is_empty())
-                .unwrap_or(instance);
-            state.provider = format!("{driver}/{model_slug}");
-            state.model = provider
-                .and_then(|p| p.models.get(model_slug))
-                .cloned()
-                .unwrap_or_else(|| model_slug.to_string());
-            let modes: Vec<&str> = match provider {
-                Some(p) if !p.runtime_modes.is_empty() => RUNTIME_MODES
-                    .iter()
-                    .copied()
-                    .filter(|m| p.runtime_modes.iter().any(|s| s == m))
-                    .collect(),
-                _ => RUNTIME_MODES.to_vec(),
-            };
-            state.runtime_modes = modes.join(",");
-            state.limits = provider.map(|p| p.limits.clone()).unwrap_or_default();
+            self.fill_thread(&mut state, id, thread);
             if self.context_thread == id {
                 state.context_used = self.context_used;
                 state.context_max = self.context_max;
@@ -1029,6 +1064,21 @@ impl T3Model {
                         state.diff_added = *added;
                         state.diff_removed = *removed;
                     }
+                }
+            }
+        }
+
+        // Connect snapshots are display-only. Never send a remote ID or
+        // filesystem path to the local server. Approvals remain local.
+        if let Some(title) = &self.window_title {
+            if let Some(Some(remote)) = self.remote_titles.get(title) {
+                if !self.threads.values().any(|t| self.desktop_title(t).as_ref() == Some(title)) {
+                    // T3_ENV_ID routes approval deep links, so keep it local.
+                    state = T3State {
+                        connected,
+                        environment_id: self.environment_id.clone(),
+                        ..remote.clone()
+                    };
                 }
             }
         }
@@ -1618,12 +1668,15 @@ fn run_session(
     let mut last_thread_subscribe = Instant::now() - THREAD_RESUBSCRIBE;
     let mut git_diff = GitDiffJob::default();
     let mut last_invoked = LastInvokedWatch::default();
+    let mut desktop = desktop::Reader::default();
 
     loop {
         // Reconcile on socket timeouts too: changing tabs need not generate
         // any server event.
         let title = shared.lock().ok().and_then(|s| s.window_title.clone());
-        let title_changed = title != model.window_title;
+        let remotes = desktop.poll(&model.environment_id, title.as_deref());
+        let title_changed = title != model.window_title || remotes.is_some();
+        if let Some(environments) = remotes { model.update_remotes(environments); }
         model.window_title = title;
         // Keep the context-usage subscription on the focused thread. A failed
         // subscription is retried, but not more than every few seconds.
@@ -1955,6 +2008,37 @@ mod tests {
         assert_eq!(git(&["status", "--porcelain"]), before);
         fs::remove_dir_all(path).unwrap();
         assert_eq!(totals, Some((4., 1.)));
+    }
+
+    #[test]
+    fn connect_threads_never_drive_local_git_scripts_or_approvals() {
+        let environment = |id: &str| {
+            let mut model = model_with(vec![shell_thread(id, "", json!({
+                "projectId":"p", "title":"work", "worktreePath":"/untrusted",
+                "pendingRuntimeRequest":{"id":"remote-request", "kind":"command"}
+            }))]);
+            model.upsert_project(&json!({"id":"p", "title":"repo",
+                "scripts":[{"id":"run","name":"Run","command":"echo hi"}]}));
+            model
+        };
+        let mut local = model_with(vec![]);
+        local.window_title = Some("repo / work".into());
+        local.update_remotes(vec![environment("remote")]);
+        let state = local.derive(true);
+        assert!(state.remote);
+        assert_eq!(state.model, "Claude Opus 5.5");
+        assert_eq!(state.limits.len(), 2);
+        assert!(state.scripts.is_empty() && state.approval_request_id.is_empty());
+        assert!(local.diff_root().is_none() && local.focused_thread_id().is_none());
+        local.update_remotes(vec![environment("remote"), environment("other")]);
+        assert!(local.derive(true).model.is_empty());
+        let mut conflict = environment("local");
+        conflict.window_title = local.window_title.clone();
+        conflict.update_remotes(vec![environment("remote")]);
+        assert!(conflict.derive(true).model.is_empty());
+        assert!(conflict.diff_root().is_none());
+        conflict.update_remotes(vec![]);
+        assert_eq!(conflict.focused_thread_id(), Some("local"));
     }
 
     #[test]
@@ -2347,7 +2431,7 @@ mod live {
                 if state.connected && !state.thread_title.is_empty()
                     && title.ends_with(&format!(" / {}", state.thread_title))
                     && state.context_used > 0.0 {
-                    eprintln!("model={} totals=+{} -{}", state.model, state.diff_added, state.diff_removed);
+                    eprintln!("model={} remote={} context={} limits={} totals=+{} -{}", state.model, state.remote, state.context_used, state.limits.len(), state.diff_added, state.diff_removed);
                     break;
                 }
                 assert!(start.elapsed() < Duration::from_secs(10), "no matching context");

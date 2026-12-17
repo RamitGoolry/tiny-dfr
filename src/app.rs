@@ -262,6 +262,7 @@ pub(crate) fn bar_layout(
 }
 
 fn store_t3_values(runtime: &mut Store, state: T3State) -> Result<()> {
+    runtime.set(key::T3_REMOTE, Value::Bool(state.remote))?;
     runtime.set(key::T3_CONNECTED, Value::Bool(state.connected))?;
     runtime.set(key::T3_ENV_ID, Value::Text(state.environment_id))?;
     runtime.set(key::T3_THREAD_ID, Value::Text(state.thread_id))?;

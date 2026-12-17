@@ -57,6 +57,24 @@ The class is the Hyprland `class` (see `hyprctl activewindow`). Values are layer
 names from the registry (today: `media`, `fkeys`). An unmapped app falls back to
 the base layer.
 
+## T3 Code and T3 Connect
+
+The T3 layer matches the focused Hyprland window title against project and
+thread names. Duplicate matches leave the controls generic. Local threads
+use the T3 server for state and actions. The local Diff key counts changes
+against the checkout's default branch, including untracked files.
+
+For T3 Connect, tiny-dfr reads the desktop app's local IndexedDB snapshots
+in the background. The model, provider limits and context usage reflect the
+last sync. Context may be missing until the desktop app caches the opened
+thread. This depends on the desktop cache format and the local T3 server
+being available. No separate remote login or SSH tunnel is required.
+
+Model and Diff shortcuts act on the focused desktop window. Remote Git
+counts are unavailable, so Diff opens the panel without showing totals.
+Script and Plan actions are local-only. Approval prompts still come from
+the local server.
+
 ## Browser tabs
 
 tiny-dfr selects a browser backend from the focused Hyprland window class:

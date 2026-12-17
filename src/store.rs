@@ -67,6 +67,7 @@ pub(crate) mod key {
     /// Context used, 0-100, or -1 when unknown.
     pub(crate) const PI_CONTEXT_PERCENT: &str = "pi.context.percent";
     pub(crate) const PI_CONTEXT_TOKENS: &str = "pi.context.tokens";
+    pub(crate) const T3_REMOTE: &str = "t3.remote";
     pub(crate) const T3_CONNECTED: &str = "t3.connected";
     pub(crate) const T3_ENV_ID: &str = "t3.env_id";
     pub(crate) const T3_THREAD_ID: &str = "t3.thread.id";
