@@ -22,7 +22,6 @@ impl TerminalKind {
 pub(crate) enum TerminalApp {
     Nvim,
     Pi,
-    Ssh,
     Shell,
     #[default]
     Unknown,
@@ -33,7 +32,6 @@ impl TerminalApp {
         match self {
             TerminalApp::Nvim => "nvim",
             TerminalApp::Pi => "pi",
-            TerminalApp::Ssh => "ssh",
             TerminalApp::Shell => "shell",
             TerminalApp::Unknown => "unknown",
         }
@@ -341,7 +339,7 @@ fn direct_terminal_app<'a>(
     procs: &'a HashMap<u32, ProcInfo>,
     descendants: &[u32],
 ) -> Option<&'a ProcInfo> {
-    for wanted in ["nvim", "pi", "ssh", "zsh", "bash", "fish"] {
+    for wanted in ["nvim", "pi", "zsh", "bash", "fish"] {
         if let Some(proc) = descendants
             .iter()
             .filter_map(|pid| procs.get(pid))
@@ -435,8 +433,6 @@ fn classify_command(command: &str) -> TerminalApp {
         TerminalApp::Nvim
     } else if command_matches(command, "pi") {
         TerminalApp::Pi
-    } else if command_matches(command, "ssh") {
-        TerminalApp::Ssh
     } else if matches!(command, "zsh" | "bash" | "fish" | "sh") {
         TerminalApp::Shell
     } else {

@@ -33,8 +33,8 @@ use crate::mpris::{MediaState, MprisClient};
 use crate::nvim_bridge::{NvimBridgeClient, NvimBridgeSnapshot};
 use crate::pi_state::{PiState, PiStateClient};
 use crate::pixel_shift::PixelShiftManager;
-use crate::remote::RemoteClient;
 use crate::store::{key, StateKey, Store, Value};
+use crate::t3code::{approval_kind_is_answerable, T3Client, T3State};
 use crate::terminal::{TerminalApp, TerminalContextClient, TerminalState};
 use crate::touch::{TouchPhase, TouchSample};
 use crate::volume::VolumeMixer;
@@ -47,6 +47,7 @@ const GLOBAL_RIGHT_TABS_LAYER: &str = "global-right-tabs";
 const MEDIA_ACTIVE_LAYER: &str = "media-active";
 const MEDIA_OVERLAY_LAYER: &str = "media-overlay";
 const BROWSER_TABS_LAYER: &str = "browser-tabs";
+const BROWSER_VIDEO_LAYER: &str = "browser-video";
 const TERMINAL_NVIM_LAYER: &str = "terminal-nvim";
 const TERMINAL_NVIM_DEBUG_LAYER: &str = "terminal-nvim-debug";
 const TERMINAL_NVIM_TEST_LAYER: &str = "terminal-nvim-test";
@@ -55,6 +56,11 @@ const TERMINAL_NVIM_DB_CONNECTIONS_LAYER: &str = "terminal-nvim-db-connections";
 const TERMINAL_PI_LAYER: &str = "terminal-pi";
 const APP_LAUNCHER_LAYER: &str = "app-launcher";
 const VLC_LAYER: &str = "vlc";
+const T3_LAYER: &str = "t3code";
+const T3_APPROVAL_LAYER: &str = "t3code-approval";
+const T3_QUESTION_LAYER: &str = "t3code-question";
+/// Hyprland window class of the T3 Code desktop app (lowercased).
+const T3_WINDOW_CLASS: &str = "com.t3tools.t3code";
 const VLC_MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.vlc";
 /// Playback rates the VLC speed button steps through.
 const MEDIA_RATES: [f64; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
@@ -74,6 +80,10 @@ pub(crate) struct App {
     runtime: Store,
     rstate: ResolverState,
     touches: HashMap<i32, TouchTarget>,
+    /// Keys sent down and not yet up.
+    held_keys: Vec<Key>,
+    /// Hyprland address of the focused window.
+    focused_window: String,
     backlight: BacklightManager,
     /// Keyboard backlight LED, driven by the keyboard-illumination slider.
     kbd: KbdBacklight,
@@ -82,9 +92,9 @@ pub(crate) struct App {
     mpris: MprisClient,
     browser: BrowserClient,
     terminal: TerminalContextClient,
-    remote: RemoteClient,
     nvim: NvimBridgeClient,
     pi_state: PiStateClient,
+    t3: T3Client,
     uinput: UInputHandle<File>,
     cfg: Config,
     width: u16,
@@ -92,6 +102,7 @@ pub(crate) struct App {
     pixel_shift: PixelShiftManager,
     /// The render target the active layer draws into; copied into the drm fb.
     surface: ImageSurface,
+    screenshot_requested: bool,
     needs_complete_redraw: bool,
     /// Last resolved layer name, for the `LAYER {} -> {}` transition log.
     prev_active: String,
@@ -147,6 +158,10 @@ fn initial_terminal_values() -> Vec<(&'static str, Value)> {
         (key::PI_PROVIDER, Value::Text(String::new())),
         (key::PI_THINKING, Value::Text(String::new())),
         (key::PI_WORKFLOW_MODE, Value::Text(String::new())),
+        (key::PI_MODEL_NAME, Value::Text(String::new())),
+        (key::PI_RUNNING, Value::Bool(false)),
+        (key::PI_CONTEXT_PERCENT, Value::Number(-1.0)),
+        (key::PI_CONTEXT_TOKENS, Value::Number(0.0)),
         (key::TERMINAL_AVAILABLE, Value::Bool(false)),
         (key::TERMINAL_NAME, Value::Text(String::new())),
         (key::TERMINAL_KIND, Value::Text(String::new())),
@@ -186,6 +201,119 @@ fn normalize_media_title(title: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Flatten the T3 worker's state into `t3.*` Store keys.
+/// Left / center / right areas of the bar. The always-global edge controls are
+/// compact; the app-control center gets the remaining width. `right_layer`
+/// is the global-right layer shown, or `None` to hide that cluster.
+/// Gap between the bar's three regions (esc / app / system keys), wider
+/// than the gap between keys so the regions read as groups (Apple used 32 px).
+const REGION_GAP_PX: i32 = 32;
+
+pub(crate) fn bar_layout(
+    width: i32,
+    height: i32,
+    right_layer: Option<&str>,
+) -> (LayerArea, LayerArea, LayerArea) {
+    let global_button_width = ((height as f64) * 2.5).round() as i32;
+    let global_button_width = global_button_width.clamp(120, 190);
+    let left_width = global_button_width;
+    // (key widths in global-button units, key count). Now playing is a
+    // double-width key so it can show the track.
+    // The extra px give the now-playing title room for a short track name.
+    let (units, keys, extra) = match right_layer {
+        None => (0, 0, 0),
+        // Now playing, play/pause, volume, brightness.
+        Some(GLOBAL_RIGHT_MEDIA_LAYER) => (4, 4, 28),
+        // Tabs, a zero-width spacer (a region-sized gap), volume, brightness.
+        Some(GLOBAL_RIGHT_TABS_LAYER) => (3, 4, 0),
+        Some(_) => (2, 2, 0),
+    };
+    // No right cluster: the center runs to the edge.
+    let (right_width, right_gap) = if keys > 0 {
+        (
+            global_button_width * units + BUTTON_SPACING_PX * (keys - 1) + extra,
+            REGION_GAP_PX,
+        )
+    } else {
+        (0, 0)
+    };
+    let center_left = left_width as f64 + REGION_GAP_PX as f64;
+    let center_width = (width - left_width - right_width - REGION_GAP_PX - right_gap).max(1);
+    let right_left = (width - right_width) as f64;
+    (
+        LayerArea {
+            left: 0.0,
+            width: left_width,
+            height,
+        },
+        LayerArea {
+            left: center_left,
+            width: center_width,
+            height,
+        },
+        LayerArea {
+            left: right_left,
+            width: right_width,
+            height,
+        },
+    )
+}
+
+fn store_t3_values(runtime: &mut Store, state: T3State) -> Result<()> {
+    runtime.set(key::T3_CONNECTED, Value::Bool(state.connected))?;
+    runtime.set(key::T3_ENV_ID, Value::Text(state.environment_id))?;
+    runtime.set(key::T3_THREAD_ID, Value::Text(state.thread_id))?;
+    runtime.set(key::T3_THREAD_TITLE, Value::Text(state.thread_title))?;
+    runtime.set(key::T3_THREAD_STATUS, Value::Text(state.thread_status))?;
+    runtime.set(key::T3_THREAD_RUNNING, Value::Bool(state.thread_running))?;
+    runtime.set(key::T3_RUNTIME_MODE, Value::Text(state.runtime_mode))?;
+    runtime.set(key::T3_RUNTIME_MODES, Value::Text(state.runtime_modes))?;
+    runtime.set(
+        key::T3_INTERACTION_MODE,
+        Value::Text(state.interaction_mode),
+    )?;
+    runtime.set(key::T3_MODEL, Value::Text(state.model))?;
+    runtime.set(key::T3_PROVIDER, Value::Text(state.provider))?;
+    runtime.set(key::T3_CONTEXT_USED, Value::Number(state.context_used))?;
+    runtime.set(key::T3_CONTEXT_MAX, Value::Number(state.context_max))?;
+    runtime.set(key::T3_DIFF_ADDED, Value::Number(state.diff_added))?;
+    runtime.set(key::T3_DIFF_REMOVED, Value::Number(state.diff_removed))?;
+    for slot in 0..key::T3_LIMIT_SLOTS {
+        let window = state.limits.get(slot);
+        runtime.set(
+            key::t3_limit(slot, "label"),
+            Value::Text(window.map(|w| w.label.clone()).unwrap_or_default()),
+        )?;
+        runtime.set(
+            key::t3_limit(slot, "percent"),
+            Value::Number(window.map(|w| w.used_percent).unwrap_or(-1.0)),
+        )?;
+        runtime.set(
+            key::t3_limit(slot, "resets_at_ms"),
+            Value::Number(window.map(|w| w.resets_at_ms).unwrap_or(0.0)),
+        )?;
+    }
+    runtime.set(
+        key::T3_APPROVAL_REQUEST_ID,
+        Value::Text(state.approval_request_id),
+    )?;
+    runtime.set(
+        key::T3_APPROVAL_THREAD_ID,
+        Value::Text(state.approval_thread_id),
+    )?;
+    runtime.set(
+        key::T3_APPROVAL_THREAD_TITLE,
+        Value::Text(state.approval_thread_title),
+    )?;
+    runtime.set(key::T3_APPROVAL_KIND, Value::Text(state.approval_kind))?;
+    runtime.set(key::T3_APPROVAL_DETAIL, Value::Text(state.approval_detail))?;
+    runtime.set(
+        key::T3_APPROVAL_COUNT,
+        Value::Number(state.approval_count as f64),
+    )?;
+    Ok(())
+}
+
 impl App {
     /// Build the App. `uinput`, `backlight`, and `kbd` are opened in `real_main`
     /// and handed in; the daemon runs in the user session, so no privilege drop is
@@ -209,9 +337,9 @@ impl App {
         let mpris = MprisClient::new();
         let browser = BrowserClient::new();
         let terminal = TerminalContextClient::new();
-        let remote = RemoteClient::new();
         let nvim = NvimBridgeClient::new();
         let pi_state = PiStateClient::new();
+        let t3 = T3Client::new();
         let mut runtime = Store::new();
         runtime
             .set(
@@ -239,6 +367,9 @@ impl App {
             .expect("built-in Store key must be valid");
         runtime
             .set(key::MEDIA_ACTIVE_TITLE, Value::Text(String::new()))
+            .expect("built-in Store key must be valid");
+        runtime
+            .set(key::MEDIA_ACTIVE_ARTIST, Value::Text(String::new()))
             .expect("built-in Store key must be valid");
         runtime
             .set(key::MEDIA_ACTIVE_ART_URL, Value::Text(String::new()))
@@ -316,6 +447,9 @@ impl App {
             .set(key::NVIM_NEOTEST_UPDATED_AT_MS, Value::Number(0.0))
             .expect("built-in Store key must be valid");
         runtime
+            .set(key::NVIM_EXTRAS_JSON, Value::Text(String::new()))
+            .expect("built-in Store key must be valid");
+        runtime
             .set(key::NVIM_DBUI_AVAILABLE, Value::Bool(false))
             .expect("built-in Store key must be valid");
         runtime
@@ -329,6 +463,8 @@ impl App {
                 key::NVIM_DBUI_CONNECTIONS_JSON,
                 Value::Text("[]".to_string()),
             )
+            .expect("built-in Store key must be valid");
+        store_t3_values(&mut runtime, T3State::default())
             .expect("built-in Store key must be valid");
         for (key, value) in initial_terminal_values() {
             runtime
@@ -388,21 +524,24 @@ impl App {
             runtime,
             rstate,
             touches,
+            held_keys: Vec::new(),
+            focused_window: String::new(),
             backlight,
             kbd,
             volume,
             mpris,
             browser,
             terminal,
-            remote,
             nvim,
             pi_state,
+            t3,
             uinput,
             cfg,
             width: geometry.width,
             height: geometry.height,
             pixel_shift,
             surface,
+            screenshot_requested: false,
             needs_complete_redraw: true,
             prev_active: String::new(),
             prev_terminal: String::new(),
@@ -424,12 +563,8 @@ impl App {
         self.refresh_browser_tabs(false)?;
         self.refresh_media()?;
         self.refresh_terminal()?;
-        let remote_changed = self.refresh_remote();
         self.refresh_nvim_bridge()?;
         self.refresh_pi_state()?;
-        if remote_changed {
-            self.needs_complete_redraw = true;
-        }
         if old_center.as_deref() != self.center_layer() || old_right != self.global_right_layer() {
             self.needs_complete_redraw = true;
         }
@@ -437,6 +572,33 @@ impl App {
     }
 
     fn refresh_media(&mut self) -> Result<()> {
+        let identity = |rt: &Store| {
+            (
+                rt.text(key::MEDIA_ACTIVE_PLAYER).unwrap_or("").to_string(),
+                rt.text(key::MEDIA_ACTIVE_TRACK_ID).unwrap_or("").to_string(),
+                crate::widgets::media::MediaWidget::seekable(rt),
+            )
+        };
+        let before = identity(&self.runtime);
+        self.refresh_media_state()?;
+        if identity(&self.runtime) != before {
+            // The player or track changed under a scrubbing finger: end the
+            // scrub now (no seek), even if the finger never moves again.
+            let slots: Vec<i32> = self.touches.keys().copied().collect();
+            for slot in slots {
+                if let Some(TouchTarget::Media { layer, btn }) = self.touches.get(&slot) {
+                    let (layer, btn) = (layer.clone(), *btn);
+                    let full = LayerArea::full(self.width as i32, self.height as i32);
+                    self.store.get_mut(&layer).on_cancel_at(btn, &self.runtime, full);
+                    self.touches.insert(slot, TouchTarget::Button { layer, btn, inside: false });
+                    self.needs_complete_redraw = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh_media_state(&mut self) -> Result<()> {
         let prefer = self.is_vlc_focused().then_some(VLC_MPRIS_PREFIX);
         if let Some(mut media) = self.mpris.refresh(prefer)? {
             if media_is_browser(&media.player) {
@@ -458,6 +620,8 @@ impl App {
                 .set(key::MEDIA_ACTIVE_STATUS, Value::Text(String::new()))?;
             self.runtime
                 .set(key::MEDIA_ACTIVE_TITLE, Value::Text(String::new()))?;
+            self.runtime
+                .set(key::MEDIA_ACTIVE_ARTIST, Value::Text(String::new()))?;
             self.runtime
                 .set(key::MEDIA_ACTIVE_ART_URL, Value::Text(String::new()))?;
             self.runtime
@@ -514,6 +678,8 @@ impl App {
         self.runtime
             .set(key::MEDIA_ACTIVE_TITLE, Value::Text(media.title))?;
         self.runtime
+            .set(key::MEDIA_ACTIVE_ARTIST, Value::Text(media.artist))?;
+        self.runtime
             .set(key::MEDIA_ACTIVE_ART_URL, Value::Text(media.art_url))?;
         self.runtime
             .set(key::MEDIA_ACTIVE_LENGTH, Value::Number(media.length_us))?;
@@ -536,29 +702,33 @@ impl App {
         self.store_terminal(state)
     }
 
-    pub(crate) fn remote_wake_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
-        self.remote.wake_fd()
+    pub(crate) fn t3_wake_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        self.t3.wake_fd()
     }
 
-    pub(crate) fn drain_remote_wake(&mut self) -> bool {
-        self.remote.drain_wake()
+    pub(crate) fn drain_t3_wake(&mut self) -> bool {
+        self.t3.drain_wake()
     }
 
-    fn refresh_remote(&mut self) -> bool {
-        self.remote.refresh()
-    }
-
-    fn on_remote_changed(&mut self) -> Result<()> {
+    fn on_t3_changed(&mut self) -> Result<()> {
         let old_center = self.center_layer().map(str::to_string);
-        let old_right = self.global_right_layer();
-        let remote_changed = self.refresh_remote();
-        self.refresh_nvim_bridge()?;
-        self.refresh_pi_state()?;
-        let new_center = self.center_layer().map(str::to_string);
-        if remote_changed || old_center != new_center || old_right != self.global_right_layer() {
+        store_t3_values(&mut self.runtime, self.t3.state())?;
+        if old_center.as_deref() != self.center_layer() {
             self.needs_complete_redraw = true;
         }
         Ok(())
+    }
+
+    fn t3_approval_pending(&self) -> bool {
+        !self
+            .runtime
+            .text(key::T3_APPROVAL_REQUEST_ID)
+            .unwrap_or("")
+            .is_empty()
+    }
+
+    fn is_t3_focused(&self) -> bool {
+        self.focused_class_lower() == T3_WINDOW_CLASS
     }
 
     fn store_terminal(&mut self, state: TerminalState) -> Result<()> {
@@ -665,33 +835,12 @@ impl App {
     }
 
     fn refresh_nvim_bridge(&mut self) -> Result<()> {
-        if self.remote_context_active() {
-            if let Some(state) = self
-                .remote
-                .latest_context()
-                .and_then(|context| context.nvim_bridge.clone())
-            {
-                return self.store_nvim_bridge(NvimBridgeSnapshot {
-                    available: true,
-                    selected: Some(state),
-                });
-            }
-        }
         let preferred_pid = self.terminal_nvim_pid();
         let snapshot = self.nvim.refresh(preferred_pid);
         self.store_nvim_bridge(snapshot)
     }
 
     fn refresh_pi_state(&mut self) -> Result<()> {
-        if self.remote_context_active() {
-            if let Some(state) = self
-                .remote
-                .latest_context()
-                .and_then(|context| context.pi_state.clone())
-            {
-                return self.store_pi_state(Some(state));
-            }
-        }
         let preferred_pid = self.runtime.number(key::TERMINAL_APP_PID).unwrap_or(0.0) as u32;
         let preferred_pid = (preferred_pid != 0).then_some(preferred_pid);
         let preferred_cwd = self
@@ -703,7 +852,7 @@ impl App {
             preferred_pid,
             (!preferred_cwd.is_empty()).then_some(preferred_cwd.as_str()),
         );
-        if state.is_none() && self.effective_terminal_app_is(TerminalApp::Pi) {
+        if state.is_none() && self.terminal_app_is(TerminalApp::Pi) {
             // Pi writes its lightweight state file cooperatively. If a write is
             // briefly missed/delayed, keep the last visible labels instead of
             // flickering back to blank while the focused app is still Pi.
@@ -728,6 +877,19 @@ impl App {
                 key::PI_WORKFLOW_MODE,
                 Value::Text(state.workflow_mode.unwrap_or_default()),
             )?;
+            self.runtime.set(
+                key::PI_MODEL_NAME,
+                Value::Text(state.model_name.unwrap_or_default()),
+            )?;
+            self.runtime.set(key::PI_RUNNING, Value::Bool(state.running))?;
+            self.runtime.set(
+                key::PI_CONTEXT_PERCENT,
+                Value::Number(state.context_percent.unwrap_or(-1.0)),
+            )?;
+            self.runtime.set(
+                key::PI_CONTEXT_TOKENS,
+                Value::Number(state.context_tokens.unwrap_or(0.0)),
+            )?;
         } else {
             self.runtime
                 .set(key::PI_MODEL, Value::Text(String::new()))?;
@@ -737,6 +899,11 @@ impl App {
                 .set(key::PI_THINKING, Value::Text(String::new()))?;
             self.runtime
                 .set(key::PI_WORKFLOW_MODE, Value::Text(String::new()))?;
+            self.runtime
+                .set(key::PI_MODEL_NAME, Value::Text(String::new()))?;
+            self.runtime.set(key::PI_RUNNING, Value::Bool(false))?;
+            self.runtime
+                .set(key::PI_CONTEXT_PERCENT, Value::Number(-1.0))?;
         }
         Ok(())
     }
@@ -802,6 +969,8 @@ impl App {
                 key::NVIM_DBUI_CONNECTIONS_JSON,
                 Value::Text(serde_json::to_string(&state.dbui.connections)?),
             )?;
+            self.runtime
+                .set(key::NVIM_EXTRAS_JSON, Value::Text(state.extras.to_string()))?;
             if !db_surface_active
                 && self.rstate.modal.as_deref() == Some(TERMINAL_NVIM_DB_CONNECTIONS_LAYER)
             {
@@ -837,6 +1006,8 @@ impl App {
                 .set(key::NVIM_NEOTEST_SUMMARY_VISIBLE, Value::Bool(false))?;
             self.runtime
                 .set(key::NVIM_NEOTEST_UPDATED_AT_MS, Value::Number(0.0))?;
+            self.runtime
+                .set(key::NVIM_EXTRAS_JSON, Value::Text(String::new()))?;
             self.runtime
                 .set(key::NVIM_DBUI_AVAILABLE, Value::Bool(false))?;
             self.runtime
@@ -880,9 +1051,29 @@ impl App {
     /// A Hyprland focus change: map the focused window class to a layer (via
     /// `app_layers` config) and let it take precedence over the base layers. An
     /// unmapped class clears `app`, falling back to the base layer.
-    pub(crate) fn on_focus(&mut self, class: &str, title: &str) {
+    pub(crate) fn on_focus(&mut self, class: &str, title: &str, window: &str) {
         let old_center = self.center_layer().map(str::to_string);
         let old_right = self.global_right_layer();
+        let old_class = self.runtime.text(key::CONTEXT_FOCUS_CLASS).unwrap_or("").to_string();
+        let window_changed = !window.is_empty() && window != self.focused_window;
+        self.focused_window = window.to_string();
+        if old_class != class || window_changed {
+            // An app's overlay sends keys to the focused window: once focus
+            // moves, it would act on the wrong app. Close it (and any one a
+            // slider gesture is covering). Sliders and the global media
+            // overlay aren't tied to an app.
+            let app_specific = |store: &LayerStore, layer: &Option<String>| {
+                layer.as_deref().is_some_and(|l| {
+                    l != MEDIA_OVERLAY_LAYER && store.get(l).slider_key().is_err()
+                })
+            };
+            if app_specific(&self.store, &self.rstate.modal) {
+                self.rstate.modal = None;
+            }
+            if app_specific(&self.store, &self.rstate.under_modal) {
+                self.rstate.under_modal = None;
+            }
+        }
         self.runtime
             .set(key::CONTEXT_FOCUS_CLASS, Value::Text(class.to_string()))
             .expect("built-in Store key must be valid");
@@ -906,8 +1097,9 @@ impl App {
         match event {
             AppEvent::Libinput(event) => self.on_libinput(event),
             AppEvent::Touch(sample) => self.on_touch(sample)?,
-            AppEvent::FocusChanged { class, title } => self.on_focus(&class, &title),
-            AppEvent::RemoteChanged => self.on_remote_changed()?,
+            AppEvent::FocusChanged { class, title, window } => self.on_focus(&class, &title, &window),
+            AppEvent::Screenshot => self.screenshot_requested = true,
+            AppEvent::T3Changed => self.on_t3_changed()?,
             AppEvent::ConfigReload => {
                 self.reload_config(cfg_mgr)?;
             }
@@ -924,6 +1116,8 @@ impl App {
             let class = self.runtime.text(key::CONTEXT_FOCUS_CLASS)?.to_string();
             self.rstate.app = self.cfg.app_layers.get(&class).cloned();
             self.touches.clear();
+            // The widgets that would have sent the key-ups are gone.
+            self.release_held_keys();
             self.needs_complete_redraw = true;
             Ok(true)
         } else {
@@ -973,16 +1167,14 @@ impl App {
             next_timeout_ms = min(next_timeout_ms, 500);
         }
 
-        if self.terminal_app_is(TerminalApp::Ssh)
-            || self.remote_context_active()
-            || self.remote.is_active()
-        {
-            next_timeout_ms = min(next_timeout_ms, 1000);
-        }
-
         // A touch awaiting release is on a timer, not an fd event — poll fast
         // enough to catch it, else the loop sleeps up to TIMEOUT_MS and the
         // release (and the key-up it sends) lags by seconds.
+        // A pending approval arms after a delay: wake to repaint it armed.
+        if !self.runtime.text(key::T3_APPROVAL_REQUEST_ID).unwrap_or("").is_empty() {
+            next_timeout_ms = min(next_timeout_ms, 100);
+        }
+
         if touch_down {
             next_timeout_ms = min(next_timeout_ms, TOUCH_ACTIVE_POLL_MS);
         }
@@ -1027,10 +1219,39 @@ impl App {
         Ok(())
     }
 
+    /// Saves the last frame, rotated to read left-to-right, for debugging.
+    fn write_screenshot(&mut self) -> Result<()> {
+        self.surface.flush();
+        let (fb_w, fb_h) = (self.surface.width(), self.surface.height());
+        let out = ImageSurface::create(Format::ARgb32, fb_h, fb_w)?;
+        {
+            let c = Context::new(&out)?;
+            // The framebuffer is portrait; the bar's x runs down it.
+            c.translate(0.0, fb_w as f64);
+            c.rotate(-std::f64::consts::FRAC_PI_2);
+            c.set_source_surface(&self.surface, 0.0, 0.0)?;
+            c.paint()?;
+        }
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("tiny-dfr");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("bar.png");
+        out.write_to_png(&mut std::fs::File::create(&path)?)?;
+        eprintln!("screenshot: wrote {}", path.display());
+        Ok(())
+    }
+
     fn render_active(&mut self, drm: &mut DrmBackend) -> Result<()> {
         let (height, width) = drm.mode().size();
         let (height_i, width_i) = (height as i32, width as i32);
-        let modal = self.rstate.modal.clone();
+        let modal = self.full_bar_modal();
+        if std::mem::take(&mut self.screenshot_requested) {
+            if let Err(err) = self.write_screenshot() {
+                eprintln!("screenshot failed: {err:#}");
+            }
+        }
         let needs_redraw = if let Some(layer) = &modal {
             self.needs_complete_redraw || self.store.get(layer).needs_redraw(&self.runtime)
         } else {
@@ -1091,46 +1312,43 @@ impl App {
     }
 
     fn bar_areas(&self, width: i32, height: i32) -> (LayerArea, LayerArea, LayerArea) {
-        // Compact always-global edge controls. The app-control center gets the
-        // remaining width instead of making Esc/Volume/Brightness full row cells.
-        let global_button_width = ((height as f64) * 2.5).round() as i32;
-        let global_button_width = global_button_width.clamp(120, 190);
-        let right_count = if self.global_right_layer() == GLOBAL_RIGHT_LAYER {
-            2
-        } else {
-            3
-        };
-        let left_width = global_button_width;
-        let right_width = global_button_width * right_count + BUTTON_SPACING_PX * (right_count - 1);
-        let center_left = left_width as f64 + BUTTON_SPACING_PX as f64;
-        let center_width = (width - left_width - right_width - BUTTON_SPACING_PX * 2).max(1);
-        let right_left = (width - right_width) as f64;
-        (
-            LayerArea {
-                left: 0.0,
-                width: left_width,
-                height,
-            },
-            LayerArea {
-                left: center_left,
-                width: center_width,
-                height,
-            },
-            LayerArea {
-                left: right_left,
-                width: right_width,
-                height,
-            },
-        )
+        let right = (!self.right_hidden()).then(|| self.global_right_layer());
+        bar_layout(width, height, right)
+    }
+
+    /// A modal that takes the whole bar: only sliders do. Other pushed
+    /// layers (tab overview, usage, shortcuts, pickers) replace the app
+    /// region and keep esc and the global keys in place.
+    fn full_bar_modal(&self) -> Option<String> {
+        self.rstate
+            .modal
+            .clone()
+            .filter(|layer| self.store.registry.get(layer).is_some_and(|l| l.slider_key().is_ok()))
     }
 
     fn center_layer(&self) -> Option<&str> {
         self.rstate
-            .substates
-            .last()
-            .map(String::as_str)
+            .modal
+            .as_deref()
+            .filter(|layer| {
+                self.store.registry.get(*layer).is_some_and(|l| l.slider_key().is_err())
+            })
+            .or_else(|| self.rstate.substates.last().map(String::as_str))
             .filter(|layer| self.store.registry.contains_key(*layer))
             .or_else(|| self.fn_base_center_layer())
+            .or_else(|| {
+                // A pending agent approval takes the bar from any app.
+                // Questions need typing, so they get a layer that opens T3.
+                let layer = if approval_kind_is_answerable(
+                    self.runtime.text(key::T3_APPROVAL_KIND).unwrap_or(""),
+                ) {
+                    T3_APPROVAL_LAYER
+                } else {
+                    T3_QUESTION_LAYER
+                };
+                (self.t3_approval_pending() && self.store.registry.contains_key(layer))
+                    .then_some(layer)
+            })
             .or_else(|| {
                 if self.no_app_focused() {
                     self.store
@@ -1153,19 +1371,24 @@ impl App {
                         .contains_key(TERMINAL_NVIM_DB_LAYER)
                         .then_some(TERMINAL_NVIM_DB_LAYER)
                 } else if self.is_ghostty_focused()
-                    && self.effective_terminal_app_is(TerminalApp::Nvim)
+                    && self.terminal_app_is(TerminalApp::Nvim)
                 {
                     self.store
                         .registry
                         .contains_key(TERMINAL_NVIM_LAYER)
                         .then_some(TERMINAL_NVIM_LAYER)
                 } else if self.is_ghostty_focused()
-                    && self.effective_terminal_app_is(TerminalApp::Pi)
+                    && self.terminal_app_is(TerminalApp::Pi)
                 {
                     self.store
                         .registry
                         .contains_key(TERMINAL_PI_LAYER)
                         .then_some(TERMINAL_PI_LAYER)
+                } else if self.is_t3_focused() {
+                    self.store
+                        .registry
+                        .contains_key(T3_LAYER)
+                        .then_some(T3_LAYER)
                 } else if self.is_vlc_focused() {
                     self.store
                         .registry
@@ -1175,8 +1398,8 @@ impl App {
                     if self.browser_media_on_focused_tab() {
                         self.store
                             .registry
-                            .contains_key(MEDIA_ACTIVE_LAYER)
-                            .then_some(MEDIA_ACTIVE_LAYER)
+                            .contains_key(BROWSER_VIDEO_LAYER)
+                            .then_some(BROWSER_VIDEO_LAYER)
                     } else {
                         self.store
                             .registry
@@ -1184,12 +1407,27 @@ impl App {
                             .then_some(BROWSER_TABS_LAYER)
                     }
                 } else {
+                    // Apps without a layer of their own get the home bar
+                    // rather than an empty strip.
                     self.rstate
                         .app
                         .as_deref()
                         .filter(|layer| self.store.registry.contains_key(*layer))
+                        .or_else(|| {
+                            self.store
+                                .registry
+                                .contains_key(APP_LAUNCHER_LAYER)
+                                .then_some(APP_LAUNCHER_LAYER)
+                        })
                 }
             })
+    }
+
+    /// The Fn base layers (F-keys, media keys) already carry volume and
+    /// brightness, so they take the whole bar and the right cluster hides.
+    fn right_hidden(&self) -> bool {
+        self.center_layer()
+            .is_some_and(|layer| self.store.base_order.iter().any(|b| b == layer))
     }
 
     fn fn_base_center_layer(&self) -> Option<&str> {
@@ -1236,22 +1474,6 @@ impl App {
         self.runtime.text(key::TERMINAL_APP).unwrap_or("") == app.as_str()
     }
 
-    fn remote_context_active(&self) -> bool {
-        self.terminal_app_is(TerminalApp::Ssh) && self.remote.latest_context().is_some()
-    }
-
-    fn remote_app_is(&self, app: TerminalApp) -> bool {
-        self.remote_context_active()
-            && self
-                .remote
-                .latest_context()
-                .is_some_and(|context| context.app == app.as_str())
-    }
-
-    fn effective_terminal_app_is(&self, app: TerminalApp) -> bool {
-        self.terminal_app_is(app) || self.remote_app_is(app)
-    }
-
     fn terminal_nvim_pid(&self) -> Option<u32> {
         let pid = self.runtime.number(key::TERMINAL_NVIM_PID).unwrap_or(0.0) as u32;
         (pid != 0).then_some(pid)
@@ -1268,13 +1490,13 @@ impl App {
     }
 
     fn nvim_debug_surface_active(&self) -> bool {
-        self.effective_terminal_app_is(TerminalApp::Nvim)
+        self.terminal_app_is(TerminalApp::Nvim)
             && (self.runtime.bool(key::NVIM_DAP_ACTIVE).unwrap_or(false)
                 || self.runtime.bool(key::NVIM_DAPUI_VISIBLE).unwrap_or(false))
     }
 
     fn nvim_test_surface_active(&self) -> bool {
-        self.effective_terminal_app_is(TerminalApp::Nvim)
+        self.terminal_app_is(TerminalApp::Nvim)
             && self
                 .runtime
                 .bool(key::NVIM_NEOTEST_SUMMARY_VISIBLE)
@@ -1282,7 +1504,7 @@ impl App {
     }
 
     fn nvim_db_surface_active(&self) -> bool {
-        self.effective_terminal_app_is(TerminalApp::Nvim)
+        self.terminal_app_is(TerminalApp::Nvim)
             && (self.runtime.bool(key::NVIM_DBUI_VISIBLE).unwrap_or(false)
                 || self.runtime.bool(key::NVIM_DBUI_IN_BUFFER).unwrap_or(false))
     }
@@ -1315,7 +1537,10 @@ impl App {
             && !self.browser_media_on_focused_tab()
             && !matches!(
                 self.center_layer(),
-                Some(MEDIA_ACTIVE_LAYER) | Some(MEDIA_OVERLAY_LAYER) | Some(VLC_LAYER)
+                Some(MEDIA_ACTIVE_LAYER) | Some(BROWSER_VIDEO_LAYER) | Some(MEDIA_OVERLAY_LAYER) | Some(VLC_LAYER) | Some("vlc-media-overlay")
+                    // An approval needs the room to show the whole request;
+                    // now playing returns once it's answered.
+                    | Some(T3_APPROVAL_LAYER) | Some(T3_QUESTION_LAYER)
             )
     }
 
@@ -1384,6 +1609,9 @@ impl App {
                 .unwrap_or(false)
             || self.runtime.is_dirty(key::PI_MODEL).unwrap_or(false)
             || self.runtime.is_dirty(key::PI_THINKING).unwrap_or(false)
+            || self.runtime.is_dirty(key::PI_MODEL_NAME).unwrap_or(false)
+            || self.runtime.is_dirty(key::PI_RUNNING).unwrap_or(false)
+            || self.runtime.is_dirty(key::PI_CONTEXT_PERCENT).unwrap_or(false)
             || self
                 .runtime
                 .is_dirty(key::PI_WORKFLOW_MODE)
@@ -1433,15 +1661,17 @@ impl App {
                 self.needs_complete_redraw,
             )?);
         }
-        let right_layer = self.global_right_layer();
-        clips.extend(self.store.get_mut(right_layer).draw_in(
-            &self.cfg,
-            right,
-            &self.surface,
-            shift,
-            &self.runtime,
-            self.needs_complete_redraw,
-        )?);
+        if !self.right_hidden() {
+            let right_layer = self.global_right_layer();
+            clips.extend(self.store.get_mut(right_layer).draw_in(
+                &self.cfg,
+                right,
+                &self.surface,
+                shift,
+                &self.runtime,
+                self.needs_complete_redraw,
+            )?);
+        }
         Ok(clips)
     }
 
@@ -1505,13 +1735,13 @@ impl App {
     }
 
     fn area_for_layer(&self, layer: &str) -> Option<LayerArea> {
-        if self.rstate.modal.as_deref() == Some(layer) {
+        if self.full_bar_modal().as_deref() == Some(layer) {
             return Some(LayerArea::full(self.width as i32, self.height as i32));
         }
         let (left, center, right) = self.bar_areas(self.width as i32, self.height as i32);
         if layer == GLOBAL_LEFT_LAYER {
             Some(left)
-        } else if layer == self.global_right_layer() {
+        } else if layer == self.global_right_layer() && !self.right_hidden() {
             Some(right)
         } else if self.center_layer() == Some(layer) {
             Some(center)
@@ -1526,9 +1756,9 @@ impl App {
     }
 
     fn hit_bar(&self, x: f64, y: f64) -> Option<(String, usize)> {
-        if let Some(modal) = &self.rstate.modal {
+        if let Some(modal) = self.full_bar_modal() {
             return self
-                .hit_layer(modal, x, y, None)
+                .hit_layer(&modal, x, y, None)
                 .map(|i| (modal.clone(), i));
         }
         for layer in [
@@ -1568,7 +1798,11 @@ impl App {
                             .on_press_at(btn, &self.runtime, area, x);
                     // Layer hand-offs and media scrub hand-offs manage their own
                     // lifecycle; everything else is a normal button press/release sequence.
-                    if matches!(action, Some(Action::MediaSeek(_))) {
+                    // A scrub (including a fine grab on the thumb, which seeks
+                    // nothing until it moves) tracks motion until release.
+                    if matches!(action, Some(Action::MediaSeek(_)))
+                        || self.store.get(&active).is_scrubbing(btn)
+                    {
                         self.touches.insert(
                             0,
                             TouchTarget::Media {
@@ -1582,7 +1816,6 @@ impl App {
                             Action::OpenModal(_)
                                 | Action::PushLayer(_)
                                 | Action::PopLayer
-                                | Action::BrowserActivateTab(_)
                                 | Action::NvimBridge(_)
                                 | Action::NvimDbConnect(_),
                         )
@@ -1592,6 +1825,7 @@ impl App {
                             TouchTarget::Button {
                                 layer: active.clone(),
                                 btn,
+                                inside: true,
                             },
                         );
                     }
@@ -1599,31 +1833,28 @@ impl App {
                 }
             }
             TouchPhase::Motion => match self.touches.get(&0) {
-                Some(TouchTarget::Button { layer, btn }) => {
+                Some(TouchTarget::Button { layer, btn, inside: true }) => {
                     let (layer, btn) = (layer.clone(), *btn);
-                    // Follow the finger: re-pressing re-lights + re-emits,
-                    // leaving releases — both no-ops if already in that
-                    // state, so we just call the matching edge each move.
-                    let hit = self.hit_layer(&layer, x, y, Some(btn)).is_some();
-                    let area = self
-                        .area_for_layer(&layer)
-                        .ok_or_else(|| anyhow!("no area for active layer `{layer}`"))?;
-                    let action = if hit {
-                        self.store
+                    // One press per touch: moving within the key does nothing;
+                    // sliding off it releases (cancels) the press for good.
+                    if self.hit_layer(&layer, x, y, Some(btn)).is_none() {
+                        let area = self
+                            .area_for_layer(&layer)
+                            .unwrap_or_else(|| LayerArea::full(self.width as i32, self.height as i32));
+                        let action = self
+                            .store
                             .get_mut(&layer)
-                            .on_press_at(btn, &self.runtime, area, x)
-                    } else {
-                        self.store
-                            .get_mut(&layer)
-                            .on_release_at(btn, &self.runtime, area)
-                    };
-                    self.apply(action, x)?;
+                            .on_cancel_at(btn, &self.runtime, area);
+                        self.touches.insert(0, TouchTarget::Button { layer, btn, inside: false });
+                        self.apply(action, x)?;
+                    }
                 }
+                Some(TouchTarget::Button { inside: false, .. }) => {}
                 Some(TouchTarget::Media { layer, btn }) => {
                     let (layer, btn) = (layer.clone(), *btn);
-                    let area = self
-                        .area_for_layer(&layer)
-                        .ok_or_else(|| anyhow!("no area for active layer `{layer}`"))?;
+                    // The scrubber left the bar mid-drag: ignore the motion;
+                    // the release still ends the touch.
+                    let Some(area) = self.area_for_layer(&layer) else { return Ok(()) };
                     let action = self
                         .store
                         .get_mut(&layer)
@@ -1641,10 +1872,21 @@ impl App {
                 let removed = self.touches.remove(&0);
                 eprintln!("[dbg {:.6}] UP removed={}", dbg_ts(), removed.is_some());
                 let action = match removed {
-                    Some(TouchTarget::Button { layer, btn }) => {
+                    // The key left the bar (layer change, Fn) under a still
+                    // finger: cancel, never commit. Plain keys still get
+                    // their key-up from on_cancel.
+                    Some(TouchTarget::Button { layer, btn, inside: true })
+                        if self.hit_layer(&layer, x, y, Some(btn)).is_none() =>
+                    {
                         let area = self
                             .area_for_layer(&layer)
-                            .ok_or_else(|| anyhow!("no area for active layer `{layer}`"))?;
+                            .unwrap_or_else(|| LayerArea::full(self.width as i32, self.height as i32));
+                        self.store.get_mut(&layer).on_cancel_at(btn, &self.runtime, area)
+                    }
+                    Some(TouchTarget::Button { layer, btn, inside: true }) => {
+                        let area = self
+                            .area_for_layer(&layer)
+                            .unwrap_or_else(|| LayerArea::full(self.width as i32, self.height as i32));
                         self.store
                             .get_mut(&layer)
                             .on_release_at(btn, &self.runtime, area)
@@ -1652,11 +1894,13 @@ impl App {
                     Some(TouchTarget::Media { layer, btn }) => {
                         let area = self
                             .area_for_layer(&layer)
-                            .ok_or_else(|| anyhow!("no area for active layer `{layer}`"))?;
+                            .unwrap_or_else(|| LayerArea::full(self.width as i32, self.height as i32));
                         self.store
                             .get_mut(&layer)
                             .on_release_at(btn, &self.runtime, area)
                     }
+                    // Already released when the finger slid off.
+                    Some(TouchTarget::Button { inside: false, .. }) => None,
                     Some(TouchTarget::Slider { .. }) => Some(Action::CloseModal),
                     None => None,
                 };
@@ -1668,6 +1912,52 @@ impl App {
 
     /// Drive the backlight idle/dim state machine — called at the end of each loop
     /// iteration, after touch handling has had its chance to `wake` it.
+    /// Touches whose key or scrubber has left the bar are cancelled at once,
+    /// for good: a layer that comes back before the finger lifts must not
+    /// receive a release (an approval would commit).
+    pub(crate) fn drop_hidden_touches(&mut self) {
+        let slots: Vec<i32> = self.touches.keys().copied().collect();
+        for slot in slots {
+            let (layer, btn) = match self.touches.get(&slot) {
+                Some(TouchTarget::Button { layer, btn, inside: true }) => (layer.clone(), *btn),
+                Some(TouchTarget::Media { layer, btn }) => (layer.clone(), *btn),
+                _ => continue,
+            };
+            if self.area_for_layer(&layer).is_some() {
+                continue;
+            }
+            let full = LayerArea::full(self.width as i32, self.height as i32);
+            let action = self.store.get_mut(&layer).on_cancel_at(btn, &self.runtime, full);
+            self.touches.insert(slot, TouchTarget::Button { layer, btn, inside: false });
+            if let Err(err) = self.apply(action, 0.0) {
+                eprintln!("cancelling a hidden touch: {err:#}");
+            }
+            self.needs_complete_redraw = true;
+        }
+    }
+
+    /// Send keys down or up, remembering what's held so every key-down gets
+    /// its key-up exactly once, whatever happens to the widget in between.
+    fn emit_keys(&mut self, keys: &Vec<Key>, press: bool) {
+        if press {
+            toggle_keys(&mut self.uinput, keys, 1);
+            self.held_keys.extend(keys.iter().copied());
+        } else {
+            let held: Vec<Key> = keys.iter().copied().filter(|k| self.held_keys.contains(k)).collect();
+            for k in &held {
+                if let Some(i) = self.held_keys.iter().position(|h| h == k) {
+                    self.held_keys.remove(i);
+                }
+            }
+            toggle_keys(&mut self.uinput, &held, 0);
+        }
+    }
+
+    fn release_held_keys(&mut self) {
+        let held = std::mem::take(&mut self.held_keys);
+        toggle_keys(&mut self.uinput, &held, 0);
+    }
+
     pub(crate) fn update_backlight(&mut self) {
         self.backlight.update_backlight(&self.cfg);
     }
@@ -1678,8 +1968,13 @@ impl App {
     pub(crate) fn apply(&mut self, action: Option<Action>, x: f64) -> Result<()> {
         let Some(action) = action else { return Ok(()) };
         match action {
+            Action::Sequence(actions) => {
+                for action in actions {
+                    self.apply(Some(action), x)?;
+                }
+            }
             Action::Key(keys, edge) => {
-                toggle_keys(&mut self.uinput, &keys, (edge == Edge::Press) as i32);
+                self.emit_keys(&keys, edge == Edge::Press);
             }
             Action::SetBrightness(level) => {
                 self.backlight.set_display_level(level);
@@ -1708,9 +2003,13 @@ impl App {
                 self.refresh_media()?;
             }
             Action::MediaSeek(position_us) => {
-                self.mpris.seek(position_us)?;
-                self.runtime
-                    .set(key::MEDIA_ACTIVE_POSITION, Value::Number(position_us))?;
+                // MPRIS seeks need the track's id; without one nothing moves,
+                // so don't pretend it did.
+                if !self.runtime.text(key::MEDIA_ACTIVE_TRACK_ID).unwrap_or("").is_empty() {
+                    self.mpris.seek(position_us)?;
+                    self.runtime
+                        .set(key::MEDIA_ACTIVE_POSITION, Value::Number(position_us))?;
+                }
             }
             Action::MediaSeekBy(offset_us) => {
                 self.mpris.seek_by(offset_us)?;
@@ -1724,6 +2023,10 @@ impl App {
             Action::BrowserActivateTab(id) => {
                 self.browser.activate_tab(&id)?;
                 self.refresh_browser_tabs(true)?;
+                // Picking a tab from the overview closes it.
+                if self.rstate.modal.as_deref() == Some("browser-tabs-overlay") {
+                    self.rstate.modal = None;
+                }
                 self.needs_complete_redraw = true;
             }
             Action::LaunchApp(command) => {
@@ -1732,29 +2035,22 @@ impl App {
                     .spawn()
                     .with_context(|| format!("launching app `{command}`"))?;
             }
-            Action::NvimBridge(action) => {
-                if self.remote_context_active() && self.remote_app_is(TerminalApp::Nvim) {
-                    self.remote.send_action(&action, None)?;
-                    if self.refresh_remote() {
-                        self.needs_complete_redraw = true;
-                    }
-                } else {
-                    self.nvim.send_action(&action, self.terminal_nvim_pid())?;
+            Action::NvimBridgeWith(action, params) => {
+                // The bridge refuses (and nothing runs) if the target moved.
+                if let Err(err) = self.nvim.send_action_with_params(&action, params, self.terminal_nvim_pid()) {
+                    eprintln!("nvim bridge refused `{action}`: {err:#}");
                 }
                 self.refresh_nvim_bridge()?;
                 self.needs_complete_redraw = true;
             }
+            Action::NvimBridge(action) => {
+                self.nvim.send_action(&action, self.terminal_nvim_pid())?;
+                self.refresh_nvim_bridge()?;
+                self.needs_complete_redraw = true;
+            }
             Action::NvimDbConnect(db_key_name) => {
-                if self.remote_context_active() && self.remote_app_is(TerminalApp::Nvim) {
-                    self.remote
-                        .send_action("dbui.connect", Some(&db_key_name))?;
-                    if self.refresh_remote() {
-                        self.needs_complete_redraw = true;
-                    }
-                } else {
-                    self.nvim
-                        .send_db_connect(&db_key_name, self.terminal_nvim_pid())?;
-                }
+                self.nvim
+                    .send_db_connect(&db_key_name, self.terminal_nvim_pid())?;
                 self.refresh_nvim_bridge()?;
                 self.rstate.modal = None;
                 self.needs_complete_redraw = true;
@@ -1765,52 +2061,57 @@ impl App {
                 fallback_keys,
                 edge,
             } => {
+                // A release always lifts whatever this key pressed, even if
+                // the bridge's state changed since (no stuck fallback keys).
+                if edge == Edge::Release {
+                    self.emit_keys(&fallback_keys, false);
+                }
                 if app == "pi" {
-                    if self.remote_context_active()
-                        && self.remote_app_is(TerminalApp::Pi)
-                        && action != "model.select"
-                    {
+                    let preferred_pid = self.terminal_app_pid();
+                    let preferred_cwd = self.terminal_cwd();
+                    let can_send = self.pi_state.can_send_action(
+                        &action,
+                        preferred_pid,
+                        preferred_cwd.as_deref(),
+                    );
+                    if can_send {
                         if edge == Edge::Press {
-                            self.remote.send_action(&action, None)?;
-                            if self.refresh_remote() {
-                                self.needs_complete_redraw = true;
-                            }
+                            self.pi_state.send_action(
+                                &action,
+                                preferred_pid,
+                                preferred_cwd.as_deref(),
+                            )?;
+                            self.refresh_pi_state()?;
+                            self.needs_complete_redraw = true;
                         }
-                    } else {
-                        let preferred_pid = self.terminal_app_pid();
-                        let preferred_cwd = self.terminal_cwd();
-                        let can_send = self.pi_state.can_send_action(
-                            &action,
-                            preferred_pid,
-                            preferred_cwd.as_deref(),
-                        );
-                        if can_send {
-                            if edge == Edge::Press {
-                                self.pi_state.send_action(
-                                    &action,
-                                    preferred_pid,
-                                    preferred_cwd.as_deref(),
-                                )?;
-                                self.refresh_pi_state()?;
-                                self.needs_complete_redraw = true;
-                            }
-                        } else if !fallback_keys.is_empty() {
-                            toggle_keys(
-                                &mut self.uinput,
-                                &fallback_keys,
-                                (edge == Edge::Press) as i32,
-                            );
-                        }
+                    } else if !fallback_keys.is_empty() {
+                        self.emit_keys(&fallback_keys, edge == Edge::Press);
                     }
                 } else if !fallback_keys.is_empty() {
-                    toggle_keys(
-                        &mut self.uinput,
-                        &fallback_keys,
-                        (edge == Edge::Press) as i32,
-                    );
+                    self.emit_keys(&fallback_keys, edge == Edge::Press);
                 }
             }
+            Action::T3(command) => {
+                self.t3.send(command)?;
+            }
+            Action::T3OpenThread(thread_id) => {
+                let env_id = self.runtime.text(key::T3_ENV_ID).unwrap_or("").to_string();
+                if !env_id.is_empty() {
+                    Command::new("xdg-open")
+                        .arg(format!("t3code://threads/{env_id}/{thread_id}"))
+                        .spawn()
+                        .context("opening the T3 Code thread")?;
+                }
+                Command::new("hyprctl")
+                    .args(["dispatch", "focuswindow", "class:com.t3tools.T3Code"])
+                    .spawn()
+                    .context("focusing T3 Code")?;
+            }
             Action::PushLayer(layer) => {
+                if let Some(entered) = self.store.registry.get_mut(&layer) {
+                    entered.on_enter();
+                }
+                self.rstate.under_modal = None;
                 self.rstate.modal = Some(layer);
                 self.needs_complete_redraw = true;
             }
@@ -1826,7 +2127,11 @@ impl App {
                 let slider_key = self.store.get(&target).slider_key()?;
                 self.refresh_key(&slider_key)?;
                 let level = self.runtime.number(slider_key.as_str())?;
-                self.rstate.modal = Some(target.clone());
+                // Keep any app overlay (scrubber, tabs, chooser) to return to.
+                let covered = self.rstate.modal.replace(target.clone());
+                if covered.as_deref().is_some_and(|l| self.store.get(l).slider_key().is_err()) {
+                    self.rstate.under_modal = covered;
+                }
                 self.store.get_mut(&target).grab_slider(level, x);
                 self.touches
                     .insert(0, TouchTarget::Slider { layer: target });
@@ -1836,6 +2141,7 @@ impl App {
                 if let Some(layer) = self.rstate.modal.take() {
                     self.store.get_mut(&layer).release_slider();
                 }
+                self.rstate.modal = self.rstate.under_modal.take();
                 self.needs_complete_redraw = true;
             }
         }

@@ -10,6 +10,10 @@ pub(crate) struct PiState {
     pub(crate) provider: Option<String>,
     pub(crate) thinking: Option<String>,
     pub(crate) workflow_mode: Option<String>,
+    pub(crate) model_name: Option<String>,
+    pub(crate) running: bool,
+    pub(crate) context_percent: Option<f64>,
+    pub(crate) context_tokens: Option<f64>,
     pub(crate) cwd: Option<String>,
     pub(crate) updated_at_ms: Option<i64>,
     #[serde(skip)]
@@ -24,6 +28,11 @@ struct PiAppState {
     model: Option<String>,
     thinking: Option<String>,
     workflow_mode: Option<String>,
+    model_name: Option<String>,
+    #[serde(default)]
+    running: bool,
+    context_percent: Option<f64>,
+    context_tokens: Option<f64>,
 }
 
 impl PiState {
@@ -35,6 +44,10 @@ impl PiState {
             provider: app.provider,
             thinking: app.thinking,
             workflow_mode: app.workflow_mode,
+            model_name: app.model_name,
+            running: app.running,
+            context_percent: app.context_percent,
+            context_tokens: app.context_tokens,
             cwd: state.cwd,
             updated_at_ms: state.updated_at_ms,
             app_bridge_socket: state.socket,

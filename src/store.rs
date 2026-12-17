@@ -20,6 +20,7 @@ pub(crate) mod key {
     pub(crate) const MEDIA_ACTIVE_TRACK_ID: &str = "media.active.track_id";
     pub(crate) const MEDIA_ACTIVE_STATUS: &str = "media.active.status";
     pub(crate) const MEDIA_ACTIVE_TITLE: &str = "media.active.title";
+    pub(crate) const MEDIA_ACTIVE_ARTIST: &str = "media.active.artist";
     pub(crate) const MEDIA_ACTIVE_ART_URL: &str = "media.active.art_url";
     pub(crate) const MEDIA_ACTIVE_LENGTH: &str = "media.active.length";
     pub(crate) const MEDIA_ACTIVE_POSITION: &str = "media.active.position";
@@ -49,10 +50,48 @@ pub(crate) mod key {
     pub(crate) const NVIM_DBUI_VISIBLE: &str = "nvim.dbui.visible";
     pub(crate) const NVIM_DBUI_IN_BUFFER: &str = "nvim.dbui.in_buffer";
     pub(crate) const NVIM_DBUI_CONNECTIONS_JSON: &str = "nvim.dbui.connections_json";
+    /// JSON: {diagnostics:{errors,warnings}, git:{branch,added,changed,removed},
+    /// frame:{name,file,line}, tests:{passed,failed,skipped,running}}.
+    pub(crate) const NVIM_EXTRAS_JSON: &str = "nvim.extras_json";
     pub(crate) const PI_MODEL: &str = "pi.model";
     pub(crate) const PI_PROVIDER: &str = "pi.provider";
     pub(crate) const PI_THINKING: &str = "pi.thinking";
     pub(crate) const PI_WORKFLOW_MODE: &str = "pi.workflow.mode";
+    pub(crate) const PI_MODEL_NAME: &str = "pi.model.name";
+    pub(crate) const PI_RUNNING: &str = "pi.running";
+    /// Context used, 0-100, or -1 when unknown.
+    pub(crate) const PI_CONTEXT_PERCENT: &str = "pi.context.percent";
+    pub(crate) const PI_CONTEXT_TOKENS: &str = "pi.context.tokens";
+    pub(crate) const T3_CONNECTED: &str = "t3.connected";
+    pub(crate) const T3_ENV_ID: &str = "t3.env_id";
+    pub(crate) const T3_THREAD_ID: &str = "t3.thread.id";
+    pub(crate) const T3_THREAD_TITLE: &str = "t3.thread.title";
+    pub(crate) const T3_THREAD_STATUS: &str = "t3.thread.status";
+    pub(crate) const T3_THREAD_RUNNING: &str = "t3.thread.running";
+    pub(crate) const T3_RUNTIME_MODE: &str = "t3.thread.runtime_mode";
+    pub(crate) const T3_RUNTIME_MODES: &str = "t3.thread.runtime_modes";
+    pub(crate) const T3_INTERACTION_MODE: &str = "t3.thread.interaction_mode";
+    pub(crate) const T3_MODEL: &str = "t3.thread.model";
+    /// Which harness runs the thread: its driver ("claudeAgent", "codex",
+    /// "pi", …) plus the model slug, for the model key's provider mark.
+    pub(crate) const T3_PROVIDER: &str = "t3.thread.provider";
+    pub(crate) const T3_CONTEXT_USED: &str = "t3.context.used";
+    pub(crate) const T3_CONTEXT_MAX: &str = "t3.context.max";
+    pub(crate) const T3_DIFF_ADDED: &str = "t3.diff.added";
+    pub(crate) const T3_DIFF_REMOVED: &str = "t3.diff.removed";
+    /// Usage-limit windows of the focused thread's provider: `t3.limit.<n>.*`.
+    pub(crate) const T3_LIMIT_SLOTS: usize = 2;
+    /// `field` is one of `label`, `percent` (-1 when the slot is empty) or
+    /// `resets_at_ms` (0 when unknown).
+    pub(crate) fn t3_limit(slot: usize, field: &str) -> String {
+        format!("t3.limit.{slot}.{field}")
+    }
+    pub(crate) const T3_APPROVAL_REQUEST_ID: &str = "t3.approval.request_id";
+    pub(crate) const T3_APPROVAL_THREAD_ID: &str = "t3.approval.thread_id";
+    pub(crate) const T3_APPROVAL_THREAD_TITLE: &str = "t3.approval.thread_title";
+    pub(crate) const T3_APPROVAL_KIND: &str = "t3.approval.kind";
+    pub(crate) const T3_APPROVAL_DETAIL: &str = "t3.approval.detail";
+    pub(crate) const T3_APPROVAL_COUNT: &str = "t3.approval.count";
     pub(crate) const TERMINAL_AVAILABLE: &str = "terminal.available";
     pub(crate) const TERMINAL_NAME: &str = "terminal.name";
     pub(crate) const TERMINAL_KIND: &str = "terminal.kind";
@@ -186,6 +225,15 @@ impl Store {
     }
 
     #[allow(dead_code)]
+    /// A comparable snapshot of several keys (missing ones included), to
+    /// tell whether what a held key would act on changed under the finger.
+    pub(crate) fn identity(&self, keys: &[&str]) -> String {
+        keys.iter()
+            .map(|k| format!("{:?}", self.value(k).ok()))
+            .collect::<Vec<_>>()
+            .join("\u{1f}")
+    }
+
     pub(crate) fn number(&self, key: &str) -> Result<f64> {
         match self.value(key)? {
             Value::Number(value) => Ok(*value),

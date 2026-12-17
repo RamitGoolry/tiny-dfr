@@ -75,11 +75,26 @@ pub(crate) struct NvimBridgeState {
     pub(crate) neotest: NvimNeotestState,
     #[serde(default)]
     pub(crate) dbui: NvimDbuiState,
+    /// Glanceable extras (diagnostics, git, debugger frame, test counts),
+    /// passed through as JSON for the status widgets.
+    pub(crate) extras: JsonValue,
 }
 
 impl NvimBridgeState {
     fn from_app_bridge(state: AppBridgeState) -> Option<NvimBridgeState> {
         let app: NvimAppState = serde_json::from_value(state.state.clone()).ok()?;
+        let raw = &state.state;
+        let extras = serde_json::json!({
+            "diagnostics": raw.get("diagnostics").cloned().unwrap_or(JsonValue::Null),
+            "git": raw.get("git").cloned().unwrap_or(JsonValue::Null),
+            "frame": raw.pointer("/dap/frame").cloned().unwrap_or(JsonValue::Null),
+            "tests": raw.pointer("/neotest/counts").cloned().unwrap_or(JsonValue::Null),
+            // The current buffer and the DB connection it's bound to.
+            "db": {
+                "buffer": raw.pointer("/dbui/buffer").cloned().unwrap_or(JsonValue::Null),
+                "key": raw.pointer("/dbui/buffer_db").cloned().unwrap_or(JsonValue::Null),
+            },
+        });
         Some(NvimBridgeState {
             pid: state.pid?,
             socket: state.socket?,
@@ -91,6 +106,7 @@ impl NvimBridgeState {
             dapui: app.dapui,
             neotest: app.neotest,
             dbui: app.dbui,
+            extras,
         })
     }
 }
@@ -121,6 +137,23 @@ impl NvimBridgeClient {
 
     pub(crate) fn send_action(&mut self, action: &str, preferred_pid: Option<u32>) -> Result<()> {
         self.send_action_with_db_key(action, None, preferred_pid)
+    }
+
+    /// Send an action with extra params (e.g. the target it must still have).
+    pub(crate) fn send_action_with_params(
+        &mut self,
+        action: &str,
+        params: Map<String, JsonValue>,
+        preferred_pid: Option<u32>,
+    ) -> Result<()> {
+        if self.states.is_empty() {
+            self.states = discover_states();
+        }
+        let state = self
+            .selected_state(preferred_pid)
+            .ok_or_else(|| anyhow!("no nvim bridge socket is available"))?;
+        app_bridge::send_action(&state.socket, action, params)
+            .with_context(|| format!("sending nvim bridge action `{action}` to {}", state.socket))
     }
 
     pub(crate) fn send_db_connect(

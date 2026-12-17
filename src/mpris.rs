@@ -14,6 +14,7 @@ pub(crate) struct MediaState {
     pub(crate) track_id: String,
     pub(crate) status: String,
     pub(crate) title: String,
+    pub(crate) artist: String,
     pub(crate) art_url: String,
     pub(crate) length_us: f64,
     pub(crate) position_us: f64,
@@ -176,6 +177,13 @@ fn read_player(conn: &Connection, player: &str) -> Result<MediaState> {
         .get("xesam:title")
         .and_then(|value| String::try_from(value.clone()).ok())
         .unwrap_or_default();
+    // xesam:artist is a list; join the names.
+    let artist = metadata
+        .get("xesam:artist")
+        .and_then(|value| Vec::<String>::try_from(value.clone()).ok())
+        .map(|names| names.join(", "))
+        .or_else(|| metadata.get("xesam:artist").and_then(|value| String::try_from(value.clone()).ok()))
+        .unwrap_or_default();
     let art_url = metadata
         .get("mpris:artUrl")
         .and_then(|value| String::try_from(value.clone()).ok())
@@ -190,6 +198,7 @@ fn read_player(conn: &Connection, player: &str) -> Result<MediaState> {
         track_id,
         status,
         title,
+        artist,
         art_url,
         length_us: length_us.max(0) as f64,
         position_us: position_us.max(0) as f64,
@@ -206,6 +215,7 @@ mod tests {
             player: player.to_string(),
             status: status.to_string(),
             title: "t".to_string(),
+            artist: String::new(),
             art_url: art.to_string(),
             length_us,
             rate: 1.0,

@@ -9,6 +9,9 @@ use crate::store::{StateKey, Store};
 use crate::widgets::{Cell, Region, Slider, SliderBackend, Widget};
 use crate::{dbg_ts, BUTTON_SPACING_PX};
 
+/// The divider between the keys of a segmented control.
+const JOINT_DIVIDER_PX: f64 = 0.0;
+
 #[derive(Clone, Copy)]
 pub(crate) struct LayerArea {
     pub(crate) left: f64,
@@ -30,23 +33,82 @@ impl LayerArea {
 pub struct FunctionLayer {
     displays_time: bool,
     pub(crate) cells: Vec<Cell>,
-    virtual_button_count: usize,
     faster_refresh: bool,
+    /// Pixel shift at the last draw: (x offset, width taken off). Touch
+    /// mapping uses the same, so targets match what's on screen.
+    drawn_shift: std::cell::Cell<(f64, f64)>,
 }
 
 impl FunctionLayer {
+    /// Each cell's `(left, width)` within a strip `width` px wide. Fixed cells
+    /// take their width; the rest is shared out by stretch. Cells are
+    /// separated by `BUTTON_SPACING_PX`.
+    fn spans(&self, width: f64) -> Vec<(f64, f64)> {
+        // The space after cell i: half a divider on each side of a joint.
+        let gap_after = |i: usize| -> f64 {
+            if self.cells[i].widget.is_joint() || self.cells.get(i + 1).is_some_and(|c| c.widget.is_joint()) {
+                JOINT_DIVIDER_PX / 2.0
+            } else {
+                BUTTON_SPACING_PX as f64
+            }
+        };
+        let gaps: f64 = (0..self.cells.len().saturating_sub(1)).map(gap_after).sum();
+        let fixed: f64 = self.cells.iter().map(|c| c.fixed as f64).sum();
+        let stretch: usize = self
+            .cells
+            .iter()
+            .filter(|c| c.fixed == 0)
+            .map(|c| c.stretch)
+            .sum();
+        let unit = ((width - gaps - fixed).max(1.0)) / stretch.max(1) as f64;
+        let mut left: f64 = 0.0;
+        self.cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let w = if c.fixed != 0 {
+                    c.fixed as f64
+                } else {
+                    unit * c.stretch as f64
+                };
+                let span = (left.floor(), (left + w).floor() - left.floor());
+                left += w + gap_after(i);
+                span
+            })
+            .collect()
+    }
+
+    /// The layer was just opened afresh: widgets drop transient state
+    /// (such as a page they were left on).
+    pub(crate) fn on_enter(&mut self) {
+        for cell in &mut self.cells {
+            match &mut cell.widget {
+                crate::widgets::Widget::DbuiConnections(dbs) => dbs.on_enter(),
+                crate::widgets::Widget::BrowserTabs(tabs) => tabs.on_enter(),
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether cell i is fused to its (left, right) neighbour.
+    fn joined(&self, i: usize) -> (bool, bool) {
+        (
+            i > 0 && self.cells[i - 1].widget.is_joint(),
+            self.cells.get(i + 1).is_some_and(|c| c.widget.is_joint()),
+        )
+    }
+
     pub(crate) fn from_cells(cells: Vec<Cell>) -> Result<FunctionLayer> {
         if cells.is_empty() {
             return Err(anyhow!("layer has 0 buttons"));
         }
-        let virtual_button_count = cells.iter().map(|cell| cell.stretch).sum();
         let displays_time = cells.iter().any(|c| c.widget.is_clock());
         let faster_refresh = cells.iter().any(|c| c.widget.needs_faster_refresh());
         Ok(FunctionLayer {
             displays_time,
             cells,
-            virtual_button_count,
             faster_refresh,
+            drawn_shift: Default::default(),
         })
     }
 
@@ -64,6 +126,7 @@ impl FunctionLayer {
             }
             cells.push(Cell {
                 stretch,
+                fixed: 0,
                 widget: Widget::from_config(cfg)?,
             });
         }
@@ -76,10 +139,11 @@ impl FunctionLayer {
             displays_time: false,
             cells: vec![Cell {
                 stretch: 1,
+                fixed: 0,
                 widget: Widget::Slider(Slider::new(backend)),
             }],
-            virtual_button_count: 1,
             faster_refresh: false,
+            drawn_shift: Default::default(),
         }
     }
     pub(crate) fn faster_refresh(&self) -> bool {
@@ -130,10 +194,51 @@ impl FunctionLayer {
         store: &Store,
         area: LayerArea,
     ) -> Option<Action> {
-        let _region = self.region_for(area, i)?;
+        // Geometry isn't needed to end a touch: it must end even if the
+        // layer left the bar meanwhile.
+        let _ = area;
         match self.cells.get_mut(i).map(|c| &mut c.widget) {
             Some(Widget::Button(b)) => b.on_release(store),
-            Some(Widget::Media(m)) => m.on_release(),
+            Some(Widget::Media(m)) => m.on_release(store),
+            Some(Widget::BrowserTabs(t)) => {
+                t.on_release();
+                None
+            }
+            _ => None,
+        }
+    }
+    /// Whether cell `i` is a media scrubber that the current touch is driving.
+    /// The media scrubber's thumb x in the first media cell, if any.
+    #[cfg(test)]
+    pub(crate) fn media_thumb_x(&self, store: &Store, area: LayerArea) -> Option<(usize, f64)> {
+        self.cells.iter().enumerate().find_map(|(i, c)| match &c.widget {
+            Widget::Media(m) => {
+                let region = self.region_for(area, i)?;
+                Some((i, m.thumb_x(&region, store)?))
+            }
+            _ => None,
+        })
+    }
+
+    pub(crate) fn is_scrubbing(&self, i: usize) -> bool {
+        matches!(self.cells.get(i).map(|c| &c.widget), Some(Widget::Media(m)) if m.scrubbing())
+    }
+
+    /// The finger slid off the widget in cell `i`.
+    pub(crate) fn on_cancel_at(&mut self, i: usize, store: &Store, area: LayerArea) -> Option<Action> {
+        // Geometry isn't needed to end a touch: it must end even if the
+        // layer left the bar meanwhile.
+        let _ = area;
+        match self.cells.get_mut(i).map(|c| &mut c.widget) {
+            Some(Widget::Button(b)) => b.on_cancel(store),
+            Some(Widget::Media(m)) => {
+                m.cancel();
+                None
+            }
+            Some(Widget::BrowserTabs(t)) => {
+                t.on_release();
+                None
+            }
             _ => None,
         }
     }
@@ -220,10 +325,6 @@ impl FunctionLayer {
         } else {
             0
         };
-        let virtual_button_width = ((area.width - pixel_shift_width as i32)
-            - (BUTTON_SPACING_PX * (self.virtual_button_count - 1) as i32))
-            .max(1) as f64
-            / self.virtual_button_count as f64;
         let (pixel_shift_x, pixel_shift_y) = pixel_shift;
 
         if complete_redraw {
@@ -234,27 +335,18 @@ impl FunctionLayer {
         c.set_font_face(&config.font_face);
         c.set_font_size(32.0);
 
-        let mut start = 0;
-        for cell in &mut self.cells {
-            let end = start + cell.stretch;
-
+        let spans = self.spans((area.width - pixel_shift_width as i32) as f64);
+        self.drawn_shift
+            .set((pixel_shift_x + (pixel_shift_width / 2) as f64, pixel_shift_width as f64));
+        let joins: Vec<(bool, bool)> = (0..self.cells.len()).map(|i| self.joined(i)).collect();
+        for ((cell, (left, width)), joined) in self.cells.iter_mut().zip(spans).zip(joins) {
             if !cell.widget.changed(store) && !complete_redraw {
-                start = end;
                 continue;
             };
-
-            let left_edge = area.left
-                + (start as f64 * (virtual_button_width + BUTTON_SPACING_PX as f64)).floor()
-                + pixel_shift_x
-                + (pixel_shift_width / 2) as f64;
-
-            let button_width = virtual_button_width
-                + ((end - start - 1) as f64 * (virtual_button_width + BUTTON_SPACING_PX as f64))
-                    .floor();
-
+            let _segment = crate::theme::Segment::enter(joined);
             let region = Region {
-                left: left_edge,
-                width: button_width,
+                left: area.left + left + pixel_shift_x + (pixel_shift_width / 2) as f64,
+                width,
                 height: area.height,
                 y_shift: pixel_shift_y,
             };
@@ -266,7 +358,6 @@ impl FunctionLayer {
                 area.width,
                 complete_redraw,
             )?);
-            start = end;
         }
 
         Ok(modified_regions)
@@ -285,23 +376,11 @@ impl FunctionLayer {
     }
 
     fn region_for(&self, area: LayerArea, i: usize) -> Option<Region> {
-        if i >= self.cells.len() {
-            return None;
-        }
-        let virtual_button_width = (area.width
-            - (BUTTON_SPACING_PX * (self.virtual_button_count - 1) as i32))
-            .max(1) as f64
-            / self.virtual_button_count as f64;
-        let start: usize = self.cells[..i].iter().map(|c| c.stretch).sum();
-        let end = start + self.cells[i].stretch;
-        let left_edge =
-            area.left + (start as f64 * (virtual_button_width + BUTTON_SPACING_PX as f64)).floor();
-        let button_width = virtual_button_width
-            + ((end - start - 1) as f64 * (virtual_button_width + BUTTON_SPACING_PX as f64))
-                .floor();
+        let (dx, taken) = self.drawn_shift.get();
+        let (left, width) = *self.spans(area.width as f64 - taken).get(i)?;
         Some(Region {
-            left: left_edge,
-            width: button_width,
+            left: area.left + dx + left,
+            width,
             height: area.height,
             y_shift: 0.0,
         })
@@ -317,39 +396,17 @@ impl FunctionLayer {
         if x < area.left || x > area.left + area.width as f64 {
             return None;
         }
-        let local_x = x - area.left;
-        let virtual_button_width = (area.width
-            - (BUTTON_SPACING_PX * (self.virtual_button_count - 1) as i32))
-            .max(1) as f64
-            / self.virtual_button_count as f64;
-
+        let (dx, taken) = self.drawn_shift.get();
+        let local_x = x - area.left - dx;
+        let spans = self.spans(area.width as f64 - taken);
+        // A touch in a gap belongs to the cell on its left.
         let i = i.unwrap_or_else(|| {
-            let virtual_i =
-                (local_x / (area.width as f64 / self.virtual_button_count as f64)) as usize;
-            // Find the cell whose virtual span contains `virtual_i`.
-            let mut acc = 0;
-            self.cells
+            spans
                 .iter()
-                .position(|cell| {
-                    acc += cell.stretch;
-                    acc > virtual_i
-                })
-                .unwrap_or(self.cells.len() - 1)
+                .rposition(|(left, _)| *left <= local_x)
+                .unwrap_or(0)
         });
-        if i >= self.cells.len() {
-            return None;
-        }
-
-        // Cumulative virtual start of cell `i`.
-        let start: usize = self.cells[..i].iter().map(|c| c.stretch).sum();
-        let end = start + self.cells[i].stretch;
-
-        let left_edge = (start as f64 * (virtual_button_width + BUTTON_SPACING_PX as f64)).floor();
-
-        let button_width = virtual_button_width
-            + ((end - start - 1) as f64 * (virtual_button_width + BUTTON_SPACING_PX as f64))
-                .floor();
-
+        let (left_edge, button_width) = *spans.get(i)?;
         if local_x < left_edge
             || local_x > (left_edge + button_width)
             || y < 0.1 * area.height as f64

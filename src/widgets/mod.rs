@@ -6,13 +6,16 @@
 pub(crate) mod browser_tabs;
 pub(crate) mod button;
 pub(crate) mod dbui_connections;
+pub(crate) mod global;
 pub(crate) mod indicator;
 pub(crate) mod media;
 pub(crate) mod slider;
+pub(crate) mod status;
+pub(crate) mod t3code;
 
 pub(crate) use browser_tabs::BrowserTabsWidget;
 pub(crate) use button::{
-    Button, DapContinuePauseButton, MediaRateButton, MediaSeekButton, PiModelButton,
+    Button, DapContinuePauseButton, MediaRateButton, PiModelButton,
     PiThinkingButton, PiWorkflowModeButton,
 };
 pub(crate) use dbui_connections::DbuiConnectionsWidget;
@@ -51,8 +54,26 @@ pub(crate) trait ButtonBackend {
     fn draw_content(&self, c: &Context, r: &Region, store: &Store);
     fn on_press(&mut self, store: &Store) -> Option<Action>;
     fn on_release(&mut self, store: &Store) -> Option<Action>;
+    /// The finger slid off the key: by default the same as a release (a held
+    /// key still needs its key-up). Keys that act on release override this
+    /// to do nothing.
+    fn on_cancel(&mut self, store: &Store) -> Option<Action> {
+        self.on_release(store)
+    }
     fn needs_redraw(&self, _store: &Store) -> bool {
         false
+    }
+    /// Called with the key's region before anything is painted, so state
+    /// that depends on where the key is can settle first.
+    fn prepare(&self, _r: &Region, _store: &Store) {}
+    /// Whether a touch that's down should light the key. Keys that refuse
+    /// a press (not yet armed) say no, so they never look pressed.
+    fn shows_pressed(&self, _store: &Store) -> bool {
+        true
+    }
+    /// The key shape to draw behind this button's content.
+    fn chrome(&self, _store: &Store) -> crate::theme::Chrome {
+        crate::theme::Chrome::Key
     }
 }
 
@@ -118,6 +139,10 @@ pub(crate) trait IndicatorBackend {
 pub(crate) trait SliderBackend {
     fn key(&self) -> StateKey;
     fn apply(&self, level: f64) -> Action;
+    /// Name shown before the track (the end icons carry the glyphs).
+    fn title(&self) -> &'static str;
+    /// Small icons at the track's low and high ends.
+    fn end_icons(&self) -> (&'static str, &'static str);
 }
 
 /// A widget occupying a cell. `Button`/`Slider` are interactive and own shared
@@ -130,16 +155,25 @@ pub(crate) enum Widget {
     DbuiConnections(DbuiConnectionsWidget),
     Indicator(Box<dyn IndicatorBackend>),
     Spacer,
+    /// Zero-width: fuses its neighbours into one segmented control (a thin
+    /// divider instead of the usual spacing, inner corners square).
+    Joint,
 }
 
 /// One slot in the button row: how many virtual columns it spans (`stretch`)
 /// plus the widget that fills it.
 pub(crate) struct Cell {
     pub(crate) stretch: usize,
+    /// A fixed width in px (0: share the free width by `stretch`).
+    pub(crate) fixed: i32,
     pub(crate) widget: Widget,
 }
 
 impl Widget {
+    pub(crate) fn is_joint(&self) -> bool {
+        matches!(self, Widget::Joint)
+    }
+
     /// Decide the widget variant from a button's config. Text/icon become an
     /// interactive `Button`; `Time` a clock indicator; `Battery` a battery
     /// indicator (falling back to a "Battery N/A" button when no device exists);
@@ -152,10 +186,20 @@ impl Widget {
                 &time,
                 cfg.locale.as_deref(),
             )?)))
-        } else if cfg.media.is_some() {
-            Ok(Widget::Media(MediaWidget::new()))
-        } else if cfg.browser_tabs.is_some() {
-            Ok(Widget::BrowserTabs(BrowserTabsWidget::new()))
+        } else if let Some(media) = cfg.media.as_deref() {
+            // `scrub` is the overlay's in-place scrubber; any other media
+            // widget opens that overlay when its progress is touched.
+            Ok(Widget::Media(if media == "scrub" {
+                MediaWidget::new()
+            } else {
+                MediaWidget::expanding_to("media-overlay")
+            }))
+        } else if let Some(mode) = cfg.browser_tabs.as_deref() {
+            Ok(Widget::BrowserTabs(if mode == "overlay" {
+                BrowserTabsWidget::overlay()
+            } else {
+                BrowserTabsWidget::new()
+            }))
         } else if let Some(battery_mode) = cfg.battery {
             if let Some(battery) = find_battery_device() {
                 Ok(Widget::Indicator(Box::new(BatteryIndicator::new(
@@ -183,12 +227,12 @@ impl Widget {
     pub(crate) fn changed(&self, store: &Store) -> bool {
         match self {
             Widget::Button(b) => b.changed(store),
-            Widget::Slider(sl) => sl.changed,
+            Widget::Slider(sl) => sl.needs_paint(),
             Widget::Media(media) => media.needs_redraw(store),
             Widget::BrowserTabs(tabs) => tabs.needs_redraw(store),
             Widget::DbuiConnections(dbs) => dbs.needs_redraw(store),
             Widget::Indicator(i) => i.needs_redraw(store),
-            Widget::Spacer => false,
+            Widget::Spacer | Widget::Joint => false,
         }
     }
 
@@ -216,12 +260,17 @@ impl Widget {
     ) -> Result<Vec<ClipRect>> {
         match self {
             Widget::Button(b) => b.draw(c, cfg, region, store, complete_redraw),
-            Widget::Slider(s) => Ok(s.draw(c, width, region.height, complete_redraw)),
+            Widget::Slider(s) => {
+                if let Ok(level) = store.number(s.backend.key().as_str()) {
+                    s.sync_level(level);
+                }
+                Ok(s.draw(c, width, region.height, complete_redraw))
+            }
             Widget::Media(m) => m.draw(c, cfg, region, store, complete_redraw),
             Widget::BrowserTabs(t) => t.draw(c, cfg, region, store, complete_redraw),
             Widget::DbuiConnections(dbs) => dbs.draw(c, cfg, region, store, complete_redraw),
             Widget::Indicator(b) => b.draw(c, region, store, complete_redraw),
-            Widget::Spacer => Ok(vec![]),
+            Widget::Spacer | Widget::Joint => Ok(vec![]),
         }
     }
 

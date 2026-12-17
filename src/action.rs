@@ -4,6 +4,8 @@
 //! so the App stays the single effectful place.
 use input_linux::Key;
 
+use crate::t3code::T3Command;
+
 /// Whether a key event is the press (down) or release (up) edge.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Edge {
@@ -13,6 +15,11 @@ pub(crate) enum Edge {
 
 /// The effect a widget asks the App to perform. Applied centrally in `apply`.
 pub(crate) enum Action {
+    /// Several effects, in order (e.g. a tap's press then release).
+    Sequence(Vec<Action>),
+    /// A Neovim bridge action with params, such as the buffer and DB
+    /// connection a query must still target when it runs.
+    NvimBridgeWith(String, serde_json::Map<String, serde_json::Value>),
     /// Emit the given keys at the given edge.
     Key(Vec<Key>, Edge),
     /// Set the display backlight to `level` (0.0..=1.0).
@@ -48,6 +55,10 @@ pub(crate) enum Action {
         fallback_keys: Vec<Key>,
         edge: Edge,
     },
+    /// Send a command to the T3 Code server (stop, approve, change mode).
+    T3(T3Command),
+    /// Bring T3 Code forward on the given thread (`t3code://` deep link).
+    T3OpenThread(String),
     /// Open a named layer as a full-bar transient overlay.
     PushLayer(String),
     /// Close the current transient layer and return to the previous bar state.
